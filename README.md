@@ -1,5 +1,9 @@
 # api_switch
 
+[![CI](https://github.com/wang33550/api_switch/actions/workflows/ci.yml/badge.svg)](https://github.com/wang33550/api_switch/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6)
+
 专为 Windows 打造的**零外部依赖、零广告、纯明文源码可审计**的 **Codex / Claude Code** API 中转站与多分组 Key 切换工具。
 
 不捆绑本地反向代理、不夹带赞助商推广预设、不上传任何遥测数据；使用 Windows 原生 **DPAPI** 加密保存密钥，支持**系统托盘一键切号**、**Claude 模型系列别名自动对齐**、**中转站余额自动探测**以及 **`happy` 远程会话环境自愈重启**。
@@ -38,16 +42,16 @@
   - **Codex**：默认自动探测并写入中转站最新主对话模型（自动剔除 embedding / image / compact / auto-review 等非主模型），也支持手动固定模型。
   - **Claude Code**：切换时自动探测该 Key 可用的模型列表，将 `opus`、`fable`、`sonnet`、`haiku` 自动映射到该渠道实际提供的最新同系列模型 ID。日常在 Claude Code 中永远只需输入 `/model fable` 或 `/model opus`，无需记忆各家后缀。
 - **系统托盘快捷切换（`-Tray`）**
-  支持一键「缩到托盘」或通过 `启动托盘常驻.vbs` 静默常驻右下角托盘；右键托盘菜单即可直接切换 Codex / Claude Code 线路并按需触发后台重启自检。
+  支持一键「缩到托盘」或通过 `启动托盘常驻.vbs` 静默常驻右下角托盘；右键托盘菜单即可直接切换 Codex / Claude Code 线路并按需触发后台重启自检。内置同配置目录单实例保护，托盘常驻时再次打开主界面会自动唤醒原有窗口，避免重复图标。
 - **两阶段并发测活与余额查询**
   并发请求 `GET /models` 检测连通性（区分 Key 失效、地址不可达/网页劫持、402/429 限流、5xx 故障）；连通正常时顺带查询兼容 OneAPI / NewAPI 的账单接口展示剩余刀数或无限额度，不支持账单接口的站点自动静默忽略。
 - **`happy` 远程会话 + Codex 桌面版重启自愈**
   内置进程树扫描与双阶段恢复（`BackgroundRestart` + `HappyResurrect`），确保重启后的 `happy daemon` 与 Codex 桌面端完整继承新线路配置，并对比进程启动时间完成闭环自检。
 - **工程与安全细节**
-  - **DPAPI 本地加密**：保存的 API Key 使用当前 Windows 账户 DPAPI 加密（`api_key_protected`），编辑已有 Key 时默认留空防误改 / 防肩窥；
+  - **DPAPI 本地加密**：保存的 API Key 使用当前 Windows 账户 DPAPI 加密（`api_key_protected`），编辑已有 Key 时默认留空防误改 / 防肩窥；输入框填入新 Key 时可直接点击「测试」验证后再决定是否保存；
   - **无损配置合并 & 原子落盘**：先写临时文件并 `Flush(true)` 刷盘再 `File.Replace` 原子替换，绝不损坏 `config.toml` / `settings.json` 中的 MCP、插件、权限与自定义项；
   - **极速环境变量广播**：直写 `HKCU\Environment` 并使用 500ms 超时的 `SendMessageTimeout` 广播一次，避开 `.NET SetEnvironmentVariable` 遇到未响应窗口卡死 15 秒的通病；
-  - **完整 CLI 与离线测试**：支持纯命令行调用，内置本地 Mock 中转站的 **136 项逻辑断言测试**与 UI 自动化冒烟测试。
+  - **完整 CLI 与离线测试**：支持纯命令行调用，内置本地 Mock 中转站的 **148 项逻辑断言测试**与 UI 自动化冒烟测试，并接入 GitHub Actions 持续集成（PowerShell 7 + Windows PowerShell 5.1）。
 
 ---
 
@@ -78,9 +82,11 @@ pwsh -NoProfile -File $s -App codex -Use relay-a/plus                           
 pwsh -NoProfile -File $s -App codex -Use relay-a/plus -Restart                        # 切换并后台重启 + 自检
 pwsh -NoProfile -File $s -App claudecode -SelfCheck                                   # 运行环境与配置自检
 pwsh -NoProfile -STA -File $s -Tray                                                   # 系统托盘常驻模式
+pwsh -NoProfile -File $s -Help                                                        # 查看命令行帮助
+pwsh -NoProfile -File $s -Version                                                     # 查看当前版本号
 ```
 
-更多细节说明（配置存储结构、Codex / Claude 写入规则、测试状态含义）请参见 **[使用说明.md](使用说明.md)**。
+更多细节说明（配置存储结构、Codex / Claude 写入规则、测试状态含义）请参见 **[使用说明.md](使用说明.md)**，版本更新记录见 **[CHANGELOG.md](CHANGELOG.md)**。
 
 ---
 

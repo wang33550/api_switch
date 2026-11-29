@@ -380,6 +380,10 @@ try {
         $script = Join-Path $PSScriptRoot "..\api_provider_switcher.ps1"
         $pwsh = (Get-Process -Id $PID).Path
         $common = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $script, "-CodexHome", $codexHome, "-ClaudeHome", $claudeHome)
+        $out = & $pwsh @common -Version 2>&1 | Out-String
+        Assert-True ($out -match "api_switch 1\.1\.0") "version: $out"
+        $out = & $pwsh @common -Help 2>&1 | Out-String
+        Assert-True ($out -match "-List" -and $out -match "-Tray") "help: $out"
         $out = & $pwsh @common -App codex -Add -Relay "cli" -BaseUrl "$base/good/v1" -Group "g1" -ApiKey "sk-good" 2>&1 | Out-String
         Assert-True ($out -match "已保存 Codex / cli / g1") "add: $out"
         $out = & $pwsh @common -App codex -Test "cli/g1" 2>&1 | Out-String
@@ -390,6 +394,47 @@ try {
         Assert-True ($out -match "共测试 \d+ 个 Key") "test-all: $out"
         $out = & $pwsh @common -App codex -Remove "cli/g1" 2>&1 | Out-String
         Assert-True ($out -match "已删除 Codex / cli / g1") "remove: $out"
+    }
+
+    Test-Case "TOML preamble scoping, escaping, billing edge cases, and instance id" {
+        $tomlWithTable = @(
+            'model_provider = "relay"',
+            '',
+            '[profiles.demo]',
+            'model = "table-model"',
+            'model_provider = "table-provider"'
+        ) -join "`n"
+        $updatedToml = Set-TomlTopString $tomlWithTable "model" 'top-$1-$&-a\b"c'
+        $parts = Split-TomlPreamble $updatedToml
+        Assert-Equal 'top-$1-$&-a\b"c' (Get-TomlTopString $parts.Preamble "model") "top-level TOML value round-trips with `$ and quotes/backslashes"
+        Assert-True ($parts.Rest -match '(?m)^model = "table-model"') "table-level model key untouched"
+        Assert-True ($parts.Rest -match '(?m)^model_provider = "table-provider"') "table-level model_provider untouched"
+        $removed = Remove-TomlTopKey $updatedToml "model"
+        Assert-True ($removed -match '(?m)^model = "table-model"') "Remove-TomlTopKey only removes top-level key"
+
+        $cfgPath = Join-Path $codexHome "config.toml"
+        @(
+            'model_provider = "relay"',
+            '',
+            '[profiles.demo]',
+            'model = "wrong-table-model"',
+            '',
+            '[model_providers.relay]',
+            'base_url = "https://relay.example/v1"',
+            'experimental_bearer_token = "sk-test"'
+        ) -join "`n" | Set-Content -LiteralPath $cfgPath -NoNewline -Encoding utf8
+        $cur = Read-CodexCurrent
+        Assert-Equal "" $cur.model "Read-CodexCurrent ignores model inside [table]"
+
+        Assert-Equal "" (ConvertFrom-BillingQuota -SubCode 200 -SubBody '{"hard_limit_usd":0}' -UsageCode 200 -UsageBody '{"total_usage":0}') "zero limit returns empty"
+        Assert-Equal "" (ConvertFrom-BillingQuota -SubCode 200 -SubBody 'not-json' -UsageCode 0 -UsageBody '') "invalid JSON returns empty"
+        Assert-Equal "总额 `$50.00" (ConvertFrom-BillingQuota -SubCode 200 -SubBody '{"hard_limit_usd":50}' -UsageCode 404 -UsageBody '') "subscription without usage returns total limit"
+
+        $id1 = Get-InstanceId "C:\Temp\CodexHome\"
+        $id2 = Get-InstanceId "c:\temp\codexhome"
+        $id3 = Get-InstanceId "C:\Temp\OtherHome"
+        Assert-Equal $id1 $id2 "instance id normalizes trailing slash and case"
+        Assert-True ($id1.Length -eq 12 -and $id1 -ne $id3) "instance id differs for distinct paths"
     }
 } finally {
     $listener.Stop(); $listener.Close()

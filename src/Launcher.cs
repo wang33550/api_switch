@@ -12,17 +12,35 @@ internal static class Program
 
     private static string ResolvePowerShell()
     {
-        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        if (!string.IsNullOrEmpty(localAppData))
+        string[] roots = new[]
         {
-            string p1 = Path.Combine(localAppData, @"Programs\PowerShell\7\pwsh.exe");
-            if (File.Exists(p1)) return p1;
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)
+        };
+        string[] rels = new[]
+        {
+            @"Programs\PowerShell\7\pwsh.exe",
+            @"PowerShell\7\pwsh.exe",
+            @"PowerShell\7\pwsh.exe"
+        };
+        for (int i = 0; i < roots.Length; i++)
+        {
+            if (string.IsNullOrEmpty(roots[i])) continue;
+            string candidate = Path.Combine(roots[i], rels[i]);
+            if (File.Exists(candidate)) return candidate;
         }
-        string progFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-        if (!string.IsNullOrEmpty(progFiles))
+        string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (string dir in pathEnv.Split(';'))
         {
-            string p2 = Path.Combine(progFiles, @"PowerShell\7\pwsh.exe");
-            if (File.Exists(p2)) return p2;
+            string trimmed = dir.Trim().Trim('"');
+            if (string.IsNullOrEmpty(trimmed)) continue;
+            try
+            {
+                string candidate = Path.Combine(trimmed, "pwsh.exe");
+                if (File.Exists(candidate)) return candidate;
+            }
+            catch { }
         }
         return "powershell.exe";
     }
@@ -33,9 +51,11 @@ internal static class Program
         string baseDir = AppDomain.CurrentDomain.BaseDirectory;
         string scriptPath = Path.Combine(baseDir, "api_provider_switcher.ps1");
         string logPath = Path.Combine(baseDir, "last_error.log");
-        string modeFlag = (args != null && args.Length > 0 && string.Equals(args[0], "-Tray", StringComparison.OrdinalIgnoreCase))
-            ? "-Tray"
-            : "-Ui";
+        bool isTray = args != null && args.Length > 0 && (
+            string.Equals(args[0], "-Tray", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(args[0], "--tray", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(args[0], "/tray", StringComparison.OrdinalIgnoreCase));
+        string modeFlag = isTray ? "-Tray" : "-Ui";
 
         try
         {

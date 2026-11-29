@@ -20,6 +20,8 @@
     [switch]$BackgroundRestart,
     [switch]$HappyResurrect,
     [switch]$LibraryOnly,
+    [switch]$Version,
+    [switch]$Help,
     [string]$ExpectedApp = "codex",
     [string]$ExpectedProfileKey = "",
     [string]$LogPath = "",
@@ -47,6 +49,7 @@ $script:ToolDir = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
 } else {
     Split-Path -Parent $script:ScriptPath
 }
+$script:AppVersion = "1.1.0"
 function Resolve-Pwsh7Candidates {
     $candidates = @()
     if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
@@ -75,7 +78,7 @@ function Write-TextUtf8NoBom {
     param([Parameter(Mandatory)][string]$Path, [AllowNull()][string]$Text)
     # Write to a temp file, flush it to disk, then swap it in. A crash or power loss mid-write
     # leaves either the old file or the new one, never a zero-filled file.
-    $tmp = "$Path.tmp-$PID"
+    $tmp = "$Path.tmp-$PID-$([guid]::NewGuid().ToString('N').Substring(0, 6))"
     $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes([string]$Text)
     $fs = [IO.File]::Open($tmp, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
     try {
@@ -93,7 +96,10 @@ function Write-TextUtf8NoBom {
     } catch {
         # Replace can fail on some filesystems or while another process holds the file; fall back.
         [IO.File]::WriteAllBytes($Path, $bytes)
-        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    } finally {
+        if (Test-Path -LiteralPath $tmp) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -699,16 +705,28 @@ function Remove-Relay {
 # TOML helpers
 # ============================================================================
 
+function Split-TomlPreamble {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) {
+        return [pscustomobject]@{ Preamble = ""; Rest = "" }
+    }
+    $firstTable = [regex]::Match($Text, "(?m)^\[")
+    if ($firstTable.Success) {
+        return [pscustomobject]@{
+            Preamble = $Text.Substring(0, $firstTable.Index)
+            Rest = $Text.Substring($firstTable.Index)
+        }
+    }
+    [pscustomobject]@{ Preamble = $Text; Rest = "" }
+}
+
 function Get-TomlTopString {
     param([string]$Text, [string]$Key)
     if ([string]::IsNullOrWhiteSpace($Text) -or [string]::IsNullOrWhiteSpace($Key)) { return "" }
     $pattern = '(?m)^\s*' + [regex]::Escape($Key) + '\s*=\s*"((?:[^"\\]|\\.)*)"'
     $match = [regex]::Match($Text, $pattern)
     if (-not $match.Success) { return "" }
-    $value = [string]$match.Groups[1].Value
-    $value = $value -replace '\\\\', '\'
-    $value = $value -replace '\"', '"'
-    $value
+    [regex]::Replace([string]$match.Groups[1].Value, '\\([\\"])', '$1')
 }
 
 function Get-TomlTopBoolean {
@@ -724,15 +742,20 @@ function Set-TomlTopString {
     param([string]$Text, [string]$Key, [string]$Value)
     $escaped = ([string]$Value).Replace('\', '\\').Replace('"', '\"')
     $line = "$Key = `"$escaped`""
+    $parts = Split-TomlPreamble $Text
     $pattern = "(?m)^\s*$([regex]::Escape($Key))\s*=.*$"
-    if ($Text -match $pattern) { return [regex]::Replace($Text, $pattern, $line, 1) }
+    if ($parts.Preamble -match $pattern) {
+        $safeLine = $line.Replace('$', '$$')
+        return ([regex]::Replace($parts.Preamble, $pattern, $safeLine, 1) + $parts.Rest)
+    }
     $line + [Environment]::NewLine + $Text
 }
 
 function Remove-TomlTopKey {
     param([string]$Text, [string]$Key)
+    $parts = Split-TomlPreamble $Text
     $pattern = "(?m)^\s*$([regex]::Escape($Key))\s*=.*\r?\n?"
-    [regex]::Replace($Text, $pattern, "", 1)
+    [regex]::Replace($parts.Preamble, $pattern, "", 1) + $parts.Rest
 }
 
 function Get-TomlProviderBlock {
@@ -825,7 +848,8 @@ function Read-CodexCurrent {
     $cfg = Get-CodexConfigPath
     if (-not (Test-Path -LiteralPath $cfg)) { return $null }
     $text = Read-TextUtf8 $cfg
-    $id = Get-TomlTopString $text "model_provider"
+    $preamble = (Split-TomlPreamble $text).Preamble
+    $id = Get-TomlTopString $preamble "model_provider"
     if ([string]::IsNullOrWhiteSpace($id)) { return $null }
     $block = Get-TomlProviderBlock $text $id
     $envKey = Get-TomlTopString $block "env_key"
@@ -842,7 +866,7 @@ function Read-CodexCurrent {
         id = $id
         display_name = $id
         base_url = Get-TomlTopString $block "base_url"
-        model = Get-TomlTopString $text "model"
+        model = Get-TomlTopString $preamble "model"
         wire_api = $wire
         env_key = $envKey
         requires_openai_auth = Get-TomlTopBoolean $block "requires_openai_auth" $true
@@ -1275,11 +1299,13 @@ function Invoke-ProbeBatch {
     $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
     $batchWatch = [Diagnostics.Stopwatch]::StartNew()
     $ctsList = [System.Collections.Generic.List[System.Threading.CancellationTokenSource]]::new()
+    $reqList = [System.Collections.Generic.List[System.Net.Http.HttpRequestMessage]]::new()
     try {
         $pending = for ($idx = 0; $idx -lt @($Items).Count; $idx++) {
             $it = $Items[$idx]
             $req = Get-ProbeRequest $it.AppType $it.BaseUrl $it.ApiKey
             $msg = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $req.Url)
+            $reqList.Add($msg)
             foreach ($h in $req.Headers.GetEnumerator()) { [void]$msg.Headers.TryAddWithoutValidation($h.Key, $h.Value) }
             [pscustomobject]@{
                 Index = $idx
@@ -1291,6 +1317,7 @@ function Invoke-ProbeBatch {
         }
         $results = foreach ($x in @($pending)) {
             $code = 0; $body = ""; $transport = ""; $ms = 0
+            $resp = $null
             try {
                 $resp = $x.Task.GetAwaiter().GetResult()
                 $code = [int]$resp.StatusCode
@@ -1302,6 +1329,8 @@ function Invoke-ProbeBatch {
                 $e = $_.Exception.GetBaseException()
                 $timedOut = $e -is [TimeoutException] -or $e -is [OperationCanceledException] -or $x.Watch.Elapsed.TotalSeconds -ge ($TimeoutSec - 0.5)
                 $transport = if ($timedOut) { "超时 (${TimeoutSec}s)" } else { $e.Message }
+            } finally {
+                if ($null -ne $resp) { $resp.Dispose() }
             }
             ConvertTo-ProbeResult -AppType $x.Item.AppType -Url $x.Url -Ms $ms -Code $code -Body $body -TransportError $transport
         }
@@ -1317,8 +1346,10 @@ function Invoke-ProbeBatch {
                 $bCts = New-Object System.Threading.CancellationTokenSource($billingTimeoutMs)
                 $ctsList.Add($bCts)
                 $subMsg = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $billing.SubUrl)
+                $reqList.Add($subMsg)
                 [void]$subMsg.Headers.TryAddWithoutValidation("Authorization", "Bearer $($it.ApiKey)")
                 $usageMsg = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $billing.UsageUrl)
+                $reqList.Add($usageMsg)
                 [void]$usageMsg.Headers.TryAddWithoutValidation("Authorization", "Bearer $($it.ApiKey)")
                 [pscustomobject]@{
                     Index = $idx
@@ -1330,13 +1361,16 @@ function Invoke-ProbeBatch {
         } else { @() }
         foreach ($b in @($billingPending)) {
             $subCode = 0; $subBody = ""; $usageCode = 0; $usageBody = ""
+            $sResp = $null; $uResp = $null
             try {
                 $sResp = $b.SubTask.GetAwaiter().GetResult()
                 $subCode = [int]$sResp.StatusCode
                 if ($subCode -ge 200 -and $subCode -lt 300) {
                     $subBody = [Text.Encoding]::UTF8.GetString($sResp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult())
                 }
-            } catch {}
+            } catch {} finally {
+                if ($null -ne $sResp) { $sResp.Dispose() }
+            }
             if ($subCode -ge 200 -and $subCode -lt 300 -and -not [string]::IsNullOrWhiteSpace($subBody)) {
                 try {
                     $uResp = $b.UsageTask.GetAwaiter().GetResult()
@@ -1344,14 +1378,20 @@ function Invoke-ProbeBatch {
                     if ($usageCode -ge 200 -and $usageCode -lt 300) {
                         $usageBody = [Text.Encoding]::UTF8.GetString($uResp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult())
                     }
-                } catch {}
+                } catch {} finally {
+                    if ($null -ne $uResp) { $uResp.Dispose() }
+                }
                 $results[$b.Index].quota = ConvertFrom-BillingQuota -SubCode $subCode -SubBody $subBody -UsageCode $usageCode -UsageBody $usageBody
             } else {
                 try { $b.Cts.Cancel() } catch {}
+                $uUnused = $null
+                try { $uUnused = $b.UsageTask.GetAwaiter().GetResult() } catch {}
+                finally { if ($null -ne $uUnused) { $uUnused.Dispose() } }
             }
         }
         return $results
     } finally {
+        foreach ($r in $reqList) { try { $r.Dispose() } catch {} }
         foreach ($c in $ctsList) { try { $c.Dispose() } catch {} }
         $client.Dispose()
     }
@@ -1517,15 +1557,21 @@ function Invoke-ApiSwitchSelfCheck {
             $anthropicApiKey = if ($settings.env) { [string](Get-NoteProperty $settings.env "ANTHROPIC_API_KEY" "") } else { "" }
             $userAnthropic = [Environment]::GetEnvironmentVariable("ANTHROPIC_AUTH_TOKEN", "User")
             $userAnthropicKey = [Environment]::GetEnvironmentVariable("ANTHROPIC_API_KEY", "User")
+            $userAnthropicBase = [Environment]::GetEnvironmentVariable("ANTHROPIC_BASE_URL", "User")
+            $userAnthropicModel = [Environment]::GetEnvironmentVariable("ANTHROPIC_MODEL", "User")
             if (([string]$current.base_url).TrimEnd("/") -ne ([string]$Profile.base_url).TrimEnd("/")) { $issues += "ANTHROPIC_BASE_URL=$($current.base_url)" }
             if ([string]$current.api_key -ne [string]$Profile.api_key) { $issues += "ANTHROPIC_AUTH_TOKEN 不是当前 API Key" }
             if (-not [string]::IsNullOrWhiteSpace($anthropicApiKey)) { $issues += "settings.json 中仍有 ANTHROPIC_API_KEY" }
-            if (-not [string]::IsNullOrWhiteSpace($userAnthropic) -or -not [string]::IsNullOrWhiteSpace($userAnthropicKey)) { $issues += "用户级 Anthropic 环境变量仍存在" }
+            if (-not [string]::IsNullOrWhiteSpace($userAnthropic) -or -not [string]::IsNullOrWhiteSpace($userAnthropicKey) -or -not [string]::IsNullOrWhiteSpace($userAnthropicBase) -or -not [string]::IsNullOrWhiteSpace($userAnthropicModel)) {
+                $issues += "用户级 Anthropic 环境变量仍存在"
+            }
             $lines += "应用: Claude Code"
             $lines += "base_url: $($current.base_url)"
             $lines += "settings token: $(Get-MaskedSecretSummary $current.api_key)"
+            $lines += "用户级 ANTHROPIC_BASE_URL: $(if ($userAnthropicBase) { $userAnthropicBase } else { 'unset' })"
             $lines += "用户级 ANTHROPIC_AUTH_TOKEN: $(Get-MaskedSecretSummary $userAnthropic)"
             $lines += "用户级 ANTHROPIC_API_KEY: $(Get-MaskedSecretSummary $userAnthropicKey)"
+            $lines += "用户级 ANTHROPIC_MODEL: $(if ($userAnthropicModel) { $userAnthropicModel } else { 'unset' })"
         }
     }
 
@@ -1963,8 +2009,21 @@ function Start-BackgroundRestart {
 # ============================================================================
 
 function New-AppTrayIcon {
+    if (-not ("ApiSwitch.IconNative" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+namespace ApiSwitch {
+    public static class IconNative {
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool DestroyIcon(IntPtr hIcon);
+    }
+}
+"@
+    }
     $bmp = New-Object Drawing.Bitmap(16, 16)
     $g = [Drawing.Graphics]::FromImage($bmp)
+    $hIcon = [IntPtr]::Zero
     try {
         $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
         $g.Clear([Drawing.Color]::Transparent)
@@ -1980,10 +2039,30 @@ function New-AppTrayIcon {
             $pen.Dispose()
             $bg.Dispose()
         }
-        return [Drawing.Icon]::FromHandle($bmp.GetHicon())
+        $hIcon = $bmp.GetHicon()
+        $tmpIcon = [Drawing.Icon]::FromHandle($hIcon)
+        try {
+            return $tmpIcon.Clone()
+        } finally {
+            $tmpIcon.Dispose()
+        }
     } finally {
+        if ($hIcon -ne [IntPtr]::Zero) { try { [void][ApiSwitch.IconNative]::DestroyIcon($hIcon) } catch {} }
         $g.Dispose()
         $bmp.Dispose()
+    }
+}
+
+function Get-InstanceId {
+    param([string]$Path = (Get-CodexHomePath))
+    $norm = ([string]$Path).Trim().TrimEnd('\', '/').ToLowerInvariant()
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($norm)
+        $hash = $sha.ComputeHash($bytes)
+        ([BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant().Substring(0, 12)
+    } finally {
+        $sha.Dispose()
     }
 }
 
@@ -2015,6 +2094,26 @@ namespace ApiSwitch {
 
 function Start-Ui {
     param([switch]$StartInTray)
+    $instId = Get-InstanceId
+    $mutexName = "Local\api_switch_$instId"
+    $showEventName = "Local\api_switch_show_$instId"
+    $createdNew = $false
+    $instanceMutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$createdNew)
+    if (-not $createdNew) {
+        if (-not $StartInTray) {
+            try {
+                $existingEvent = [System.Threading.EventWaitHandle]::OpenExisting($showEventName)
+                try { [void]$existingEvent.Set() } finally { $existingEvent.Dispose() }
+            } catch {}
+        }
+        $instanceMutex.Dispose()
+        return
+    }
+
+    $showEvent = $null
+    $showTimer = $null
+    try {
+    $showEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset, $showEventName)
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
     try { [Windows.Forms.Application]::SetUnhandledExceptionMode([Windows.Forms.UnhandledExceptionMode]::CatchException) } catch {}
@@ -2706,7 +2805,15 @@ function Start-Ui {
         switch ($script:mode) {
             "tool" { Invoke-TestKeys @($script:profiles | Where-Object { $_.app_type -eq $script:sel.App } | ForEach-Object { $_.profile_key }) (Get-AppDisplayName $script:sel.App) }
             "relay" { Invoke-TestKeys @($script:profiles | Where-Object { $_.app_type -eq $script:sel.App -and $_.relay -ieq $script:sel.Relay } | ForEach-Object { $_.profile_key }) $script:sel.Relay }
-            "key" { Invoke-TestKeys @($script:sel.Key) "$($script:sel.Relay)" }
+            "key" {
+                $curP = Get-SelectedProfile
+                $typedKey = $textKey.Text.Trim()
+                if ($curP -and -not [string]::IsNullOrWhiteSpace($typedKey) -and $typedKey -ne [string]$curP.api_key) {
+                    Invoke-TestForm
+                } else {
+                    Invoke-TestKeys @($script:sel.Key) "$($script:sel.Relay)"
+                }
+            }
             default { Invoke-TestForm }
         }
     })
@@ -2757,7 +2864,16 @@ function Start-Ui {
             $form.Hide()
         }
     })
+    $showTimer = New-Object Windows.Forms.Timer
+    $showTimer.Interval = 300
+    $showTimer.add_Tick({
+        if ($null -ne $showEvent -and $showEvent.WaitOne(0)) { Restore-FromTray }
+    })
+    $showTimer.Start()
+
     $form.add_FormClosed({
+        try { if ($showTimer) { $showTimer.Stop(); $showTimer.Dispose() } } catch {}
+        try { if ($script:job) { $script:job.Timer.Stop(); $script:job.Timer.Dispose(); $script:job.Ps.Dispose(); $script:job = $null } } catch {}
         try { $trayIcon.Visible = $false; $trayIcon.Dispose() } catch {}
         try { $trayMenu.Dispose() } catch {}
         try { if ($appIcon) { $appIcon.Dispose() } } catch {}
@@ -2767,6 +2883,13 @@ function Start-Ui {
 
     Show-Detail $null
     [void]$form.ShowDialog()
+    } finally {
+        try { if ($showTimer) { $showTimer.Stop(); $showTimer.Dispose() } } catch {}
+        try { if ($showEvent) { $showEvent.Dispose() } } catch {}
+        try { if ($script:job) { $script:job.Timer.Stop(); $script:job.Timer.Dispose(); $script:job.Ps.Dispose(); $script:job = $null } } catch {}
+        try { $instanceMutex.ReleaseMutex() } catch {}
+        try { $instanceMutex.Dispose() } catch {}
+    }
 }
 
 
@@ -2797,6 +2920,34 @@ function Show-List {
 
 # Dot-sourced by the UI worker runspace and by tests: define functions only.
 if ($LibraryOnly) { return }
+
+if ($Version) {
+    "api_switch $script:AppVersion"
+    exit 0
+}
+
+if ($Help) {
+    @(
+        "api_switch $script:AppVersion - Codex / Claude Code API 中转站切换器"
+        ""
+        "用法:"
+        "  -Ui                           打开图形界面（无参数时默认）"
+        "  -Tray                         以系统托盘常驻模式启动"
+        "  -List                         树形列出所有中转站、分组 Key 与状态"
+        "  -App <codex|claudecode>       指定目标工具（默认 codex）"
+        "  -Add -BaseUrl <url> [-Relay <name>] [-Group <name>] -ApiKey <key> [-Model <id>]"
+        "                                新增中转站或给已有中转站添加分组 Key"
+        "  -Use <中转站/分组|ProfileKey>  切换到指定线路"
+        "  -Remove <中转站/分组|ProfileKey> 删除指定 Key"
+        "  -Test <中转站/分组|ProfileKey> 测试单个 Key 连通性与余额"
+        "  -TestAll                      并行测试全部 Key"
+        "  -SelfCheck                    对当前激活配置执行环境与配置自检"
+        "  -Restart                      触发后台重启（含 happy daemon / Codex 桌面端）并自检"
+        "  -Version                      显示版本号"
+        "  -Help                         显示本帮助信息"
+    ) -join [Environment]::NewLine
+    exit 0
+}
 
 if ($HappyResurrect) {
     Invoke-HappyResurrect -AppType $ExpectedApp -ProfileKey $ExpectedProfileKey -DelaySeconds $DelaySeconds

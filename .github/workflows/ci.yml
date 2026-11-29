@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check PowerShell syntax and file encodings
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $psFiles = Get-ChildItem -Recurse -Filter *.ps1
+          foreach ($f in $psFiles) {
+            $bytes = [IO.File]::ReadAllBytes($f.FullName)
+            $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+            if (-not $hasBom) { throw "Missing UTF-8 BOM: $($f.FullName)" }
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors -and $errors.Count -gt 0) {
+              $msg = ($errors | ForEach-Object { "$($_.Extent.StartLineNumber): $($_.Message)" }) -join "`n"
+              throw "Parse error in $($f.FullName):`n$msg"
+            }
+          }
+          foreach ($name in @("启动api_switch.cmd", "启动托盘常驻.vbs")) {
+            $bytes = [IO.File]::ReadAllBytes((Join-Path $PWD $name))
+            $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+            if ($hasBom) { throw "Unexpected UTF-8 BOM in $name" }
+          }
+          Write-Host "Checked $($psFiles.Count) PowerShell scripts."
+
+      - name: Run logic tests (PowerShell 7)
+        shell: pwsh
+        run: pwsh -NoProfile -File .\tests\run-tests.ps1 -NoUi
+
+      - name: Run logic tests (Windows PowerShell 5.1)
+        shell: powershell
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\api_switch.Tests.ps1
+
+      - name: Build launcher executable
+        shell: powershell
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build-launcher.ps1
+          if (-not (Test-Path .\启动api_switch.exe)) { throw "启动api_switch.exe was not generated." }
