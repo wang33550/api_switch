@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Check PowerShell syntax and file encodings
         shell: pwsh
@@ -46,7 +46,8 @@ jobs:
         run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\api_switch.Tests.ps1
 
       - name: Build launcher executable
-        shell: powershell
+        shell: pwsh
         run: |
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build-launcher.ps1
+          if ($LASTEXITCODE -ne 0) { throw "build-launcher.ps1 failed with exit code $LASTEXITCODE" }
           if (-not (Test-Path .\启动api_switch.exe)) { throw "启动api_switch.exe was not generated." }
