@@ -381,7 +381,7 @@ try {
         $pwsh = (Get-Process -Id $PID).Path
         $common = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $script, "-CodexHome", $codexHome, "-ClaudeHome", $claudeHome)
         $out = & $pwsh @common -Version 2>&1 | Out-String
-        Assert-True ($out -match "api_switch 1\.1\.0") "version: $out"
+        Assert-True ($out -match "api_switch 1\.1\.1") "version: $out"
         $out = & $pwsh @common -Help 2>&1 | Out-String
         Assert-True ($out -match "-List" -and $out -match "-Tray") "help: $out"
         $out = & $pwsh @common -App codex -Add -Relay "cli" -BaseUrl "$base/good/v1" -Group "g1" -ApiKey "sk-good" 2>&1 | Out-String

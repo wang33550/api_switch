@@ -21,7 +21,7 @@ function Get-Status { (All $script:w $CT::Text | Where-Object { $_.Current.Bound
 function Wait-Idle { Start-Sleep -Milliseconds 200; [void](Wait-Until { $b = Btn "刷新"; $b -and $b.Current.IsEnabled }) }
 function Btn([string]$name) { All $script:w $CT::Button | Where-Object { $_.Current.Name -eq $name -and -not $_.Current.IsOffscreen } | Select-Object -First 1 }
 Add-Type -AssemblyName System.Windows.Forms
-Add-Type -Namespace W -Name N -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);'
+Add-Type -Namespace W -Name N -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr hDlg, int nIDDlgItem);'
 # BM_CLICK is posted, not sent: UIA Invoke would block while the handler shows a modal MessageBox.
 function Click([string]$name) {
     $b = Btn $name; if (-not $b) { throw "button '$name' not found" }
@@ -37,16 +37,22 @@ function Select-Node([string]$prefix) {
     $n.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select(); Start-Sleep -Milliseconds 300
 }
 function Close-Dialog {
-    # Returns the MessageBox text, then presses Enter (OK / Yes) or N (No). MessageBox parts show up as Panes.
+    # Returns the MessageBox text, then clicks OK / Yes (or No when -No is set) via Win32 GetDlgItem + BM_CLICK.
     param([switch]$No)
     $d = Wait-Until { $script:w.FindFirst([Windows.Automation.TreeScope]::Children, (Cond ([Windows.Automation.AutomationElement]::ControlTypeProperty) ([Windows.Automation.ControlType]::Window))) }
     if (-not $d) { return $null }
     Start-Sleep -Milliseconds 150
     $text = (@($d.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) |
         ForEach-Object { $_.Current.Name } | Where-Object { $_ -and $_ -notmatch '^(确定|是\(Y\)|否\(N\)|OK|Yes|No)$' }) -join " "
-    [void][W.N]::SetForegroundWindow([IntPtr]$d.Current.NativeWindowHandle)
-    Start-Sleep -Milliseconds 100
-    [System.Windows.Forms.SendKeys]::SendWait($(if ($No) { "n" } else { "{ENTER}" }))
+    $hDlg = [IntPtr]$d.Current.NativeWindowHandle
+    $ids = if ($No) { @(7, 2) } else { @(1, 6, 2) }
+    $hBtn = [IntPtr]::Zero
+    foreach ($id in $ids) {
+        $cand = [W.N]::GetDlgItem($hDlg, $id)
+        if ($cand -ne [IntPtr]::Zero) { $hBtn = $cand; break }
+    }
+    if ($hBtn -eq [IntPtr]::Zero) { throw "dialog button not found ($text)" }
+    [void][W.N]::PostMessage($hBtn, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
     [void](Wait-Until { -not $script:w.FindFirst([Windows.Automation.TreeScope]::Children, (Cond ([Windows.Automation.AutomationElement]::ControlTypeProperty) ([Windows.Automation.ControlType]::Window))) } 5)
     if ($env:UI_DEBUG) { Write-Host "    [dialog] $text" }
     $text

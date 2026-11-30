@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.1.1] - 2026-11-30
+
+### Fixed
+- **修复 PowerShell 7.6（.NET 10）下 WinForms 启动 GDI+ 崩溃**：使用 `Panel` + `Splitter` 替代 `System.Windows.Forms.SplitContainer`，消除 `SplitContainer.RepaintSplitterRect()` 在 `OnVisibleChanged` 阶段抛出的 `A generic error occurred in GDI+` 异常，同时保留可拖拽调整的双栏布局。
+- **提升 UI 冒烟测试弹窗关闭稳定性**：`tests/ui-smoke.ps1` 改用 Win32 `GetDlgItem`（`IDOK`/`IDYES`/`IDNO`/`IDCANCEL`）+ `BM_CLICK` 直接点击弹窗按钮，避免受限会话下 `SendKeys.SendWait` 触发 `Access is denied`。
+
 ## [1.1.0] - 2026-11-30
 
 ### Added

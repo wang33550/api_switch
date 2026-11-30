@@ -49,7 +49,7 @@ $script:ToolDir = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
 } else {
     Split-Path -Parent $script:ScriptPath
 }
-$script:AppVersion = "1.1.0"
+$script:AppVersion = "1.1.1"
 function Resolve-Pwsh7Candidates {
     $candidates = @()
     if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
@@ -2178,10 +2178,22 @@ function Start-Ui {
     $status.Padding = New-Object Windows.Forms.Padding(10, 6, 10, 0)
     $status.AutoEllipsis = $true
 
-    $split = New-Object Windows.Forms.SplitContainer
-    $split.Dock = "Fill"
-    $split.FixedPanel = "Panel1"
-    $split.SplitterDistance = 400
+    $content = New-Object Windows.Forms.Panel
+    $content.Dock = "Fill"
+    $leftPane = New-Object Windows.Forms.Panel
+    $leftPane.Dock = "Left"
+    $leftPane.Width = 400
+    $splitter = New-Object Windows.Forms.Splitter
+    $splitter.Dock = "Left"
+    $splitter.Width = 5
+    $splitter.MinSize = 240
+    $splitter.MinExtra = 420
+    $splitter.BackColor = [Drawing.SystemColors]::ControlLight
+    $rightPane = New-Object Windows.Forms.Panel
+    $rightPane.Dock = "Fill"
+    $content.Controls.Add($rightPane)
+    $content.Controls.Add($splitter)
+    $content.Controls.Add($leftPane)
 
     # ---- left: tree + toolbar --------------------------------------------------
     $tree = New-Object Windows.Forms.TreeView
@@ -2207,8 +2219,8 @@ function Start-Ui {
     $btnTestAll = New-Button "测试全部" 90
     $btnReload = New-Button "刷新" 64
     $treeBar.Controls.AddRange(@($btnNewRelay, $btnNewKey, $btnTestAll, $btnReload))
-    $split.Panel1.Controls.Add($tree)
-    $split.Panel1.Controls.Add($treeBar)
+    $leftPane.Controls.Add($tree)
+    $leftPane.Controls.Add($treeBar)
 
     # ---- right: detail panel ---------------------------------------------------
     $detail = New-Object Windows.Forms.TableLayoutPanel
@@ -2217,7 +2229,7 @@ function Start-Ui {
     $detail.ColumnCount = 2
     [void]$detail.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle([Windows.Forms.SizeType]::Absolute, 96)))
     [void]$detail.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle([Windows.Forms.SizeType]::Percent, 100)))
-    $split.Panel2.Controls.Add($detail)
+    $rightPane.Controls.Add($detail)
 
     $title = New-Object Windows.Forms.Label
     $title.AutoSize = $true
@@ -2302,7 +2314,7 @@ function Start-Ui {
     $detail.Controls.Add($actionBar, 0, $script:row)
     $detail.SetColumnSpan($actionBar, 2)
 
-    $form.Controls.Add($split)
+    $form.Controls.Add($content)
     $form.Controls.Add($status)
     $form.Controls.Add($topBar)
     $allButtons = @($btnNewRelay, $btnNewKey, $btnTestAll, $btnReload, $btnSave, $btnCancel, $btnTest, $btnUse, $btnDelete, $btnSelfCheck, $btnRestart)
