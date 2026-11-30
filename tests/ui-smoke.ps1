@@ -3,6 +3,7 @@
 #   powershell -NoProfile -STA -File .\tests\ui-smoke.ps1
 param([int]$TimeoutSec = 20)
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
+$uiWatch = [Diagnostics.Stopwatch]::StartNew()
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $A = [Windows.Automation.AutomationElement]; $T = [Windows.Automation.TreeScope]; $CT = [Windows.Automation.ControlType]
 $fail = [System.Collections.Generic.List[string]]::new()
@@ -18,7 +19,7 @@ function Wait-Until([scriptblock]$Test, [int]$Sec = $TimeoutSec) {
     $null
 }
 function Get-Status { (All $script:w $CT::Text | Where-Object { $_.Current.BoundingRectangle.Bottom -gt $script:w.Current.BoundingRectangle.Bottom - 45 } | Select-Object -Last 1).Current.Name }
-function Wait-Idle { Start-Sleep -Milliseconds 200; [void](Wait-Until { $b = Btn "刷新"; $b -and $b.Current.IsEnabled }) }
+function Wait-Idle { Start-Sleep -Milliseconds 120; [void](Wait-Until { $b = Btn "刷新"; $b -and $b.Current.IsEnabled }) }
 function Btn([string]$name) { All $script:w $CT::Button | Where-Object { $_.Current.Name -eq $name -and -not $_.Current.IsOffscreen } | Select-Object -First 1 }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -Namespace W -Name N -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr hDlg, int nIDDlgItem);'
@@ -34,7 +35,7 @@ function Tree-Item([string]$prefix) { All $script:w $CT::TreeItem | Where-Object
 function Select-Node([string]$prefix) {
     $n = Wait-Until { Tree-Item $prefix } 5
     if (-not $n) { throw "tree node '$prefix' not found" }
-    $n.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select(); Start-Sleep -Milliseconds 300
+    $n.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select(); Start-Sleep -Milliseconds 150
 }
 function Close-Dialog {
     # Returns the MessageBox text, then clicks OK / Yes (or No when -No is set) via Win32 GetDlgItem + BM_CLICK.
@@ -88,6 +89,8 @@ $pwsh = @(
 $proc = Start-Process $pwsh -ArgumentList @("-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", "`"$script_`"", "-Ui", "-CodexHome", "`"$sandbox\.codex`"", "-ClaudeHome", "`"$sandbox\.claude`"") -PassThru
 $script:procId = $proc.Id
 $p2 = $null
+$trayProc = $null
+$trayWake = $null
 try {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $script:w = Wait-Until { $A::RootElement.FindFirst($T::Children, (New-Object Windows.Automation.AndCondition((Cond $A::NameProperty "api_switch"), (Cond $A::ProcessIdProperty $proc.Id)))) }
@@ -98,7 +101,7 @@ try {
 
     Write-Host "add relay"
     Select-Node "Codex"
-    Click "＋ 中转站"; Start-Sleep -Milliseconds 300
+    Click "＋ 中转站"; Start-Sleep -Milliseconds 120
     $e = @(Edits)   # relay, base url, group, key, model(combo edit)
     Set-Edit $e[0] "mockrelay"; Set-Edit $e[1] "$base/good/v1"; Set-Edit $e[2] "plus"; Set-Edit $e[3] "sk-good"
     Click "测试"; $t = Close-Dialog; Wait-Idle
@@ -109,12 +112,12 @@ try {
 
     Write-Host "add second key"
     Select-Node "mockrelay"
-    Click "＋ Key"; Start-Sleep -Milliseconds 300
+    Click "＋ Key"; Start-Sleep -Milliseconds 120
     $e = @(Edits)   # group, key, model
     Set-Edit $e[0] "team"; Set-Edit $e[1] "sk-wrong"
     Click "保存"; Wait-Idle
     Check ($null -ne (Tree-Item "team")) "second key under same relay"
-    Click "＋ Key"; Start-Sleep -Milliseconds 300
+    Click "＋ Key"; Start-Sleep -Milliseconds 120
     $e = @(Edits); Set-Edit $e[0] "PLUS"; Set-Edit $e[1] "sk-x"
     Click "保存"; $t = Close-Dialog; Wait-Idle
     Check ($t -match "已有分组") "duplicate group rejected: $t"
@@ -129,6 +132,8 @@ try {
     Select-Node "team"
     $e = @(Edits)   # group, key, model
     Set-Edit $e[0] "team-fixed"; Set-Edit $e[1] "sk-good"
+    Click "测试"; $t = Close-Dialog; Wait-Idle
+    Check ($t -match "连接正常" -and $t -match "gpt-6\.1-sol") "test unsaved replacement key before saving: $t"
     Click "保存"; Wait-Idle
     Check ($null -ne (Tree-Item "team-fixed")) "group renamed"
     Check ((Tree-Item "team-fixed").Current.Name -match "未测试") "new key clears old result"
@@ -166,17 +171,35 @@ try {
     $woken = Wait-Until { [Windows.Automation.AutomationElement]::RootElement.FindFirst([Windows.Automation.TreeScope]::Children, (New-Object Windows.Automation.AndCondition((Cond ([Windows.Automation.AutomationElement]::NameProperty) "api_switch"), (Cond ([Windows.Automation.AutomationElement]::ProcessIdProperty) $proc.Id)))) } 8
     Check ($null -ne $woken) "second launch wakes original window from tray"
     if ($woken) { $script:w = $woken }
+
+    Write-Host "start directly in -Tray & wake"
+    if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+    $sandbox2 = Join-Path $sandbox "tray_only"
+    New-Item -ItemType Directory "$sandbox2\.codex", "$sandbox2\.claude" -Force | Out-Null
+    $trayProc = Start-Process $pwsh -ArgumentList @("-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", "`"$script_`"", "-Tray", "-CodexHome", "`"$sandbox2\.codex`"", "-ClaudeHome", "`"$sandbox2\.claude`"") -PassThru
+    Start-Sleep -Seconds 2
+    $trayWinBefore = [Windows.Automation.AutomationElement]::RootElement.FindFirst([Windows.Automation.TreeScope]::Children, (New-Object Windows.Automation.AndCondition((Cond ([Windows.Automation.AutomationElement]::NameProperty) "api_switch"), (Cond ([Windows.Automation.AutomationElement]::ProcessIdProperty) $trayProc.Id))))
+    Check (-not $trayProc.HasExited) "-Tray process stays alive"
+    Check ($null -eq $trayWinBefore) "-Tray starts without showing main window"
+    $trayWake = Start-Process $pwsh -ArgumentList @("-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", "`"$script_`"", "-Ui", "-CodexHome", "`"$sandbox2\.codex`"", "-ClaudeHome", "`"$sandbox2\.claude`"") -PassThru
+    $wakeExited = Wait-Until { $trayWake.HasExited } 8
+    Check ([bool]$wakeExited) "-Ui secondary launch exits cleanly against -Tray"
+    $trayWinAfter = Wait-Until { [Windows.Automation.AutomationElement]::RootElement.FindFirst([Windows.Automation.TreeScope]::Children, (New-Object Windows.Automation.AndCondition((Cond ([Windows.Automation.AutomationElement]::NameProperty) "api_switch"), (Cond ([Windows.Automation.AutomationElement]::ProcessIdProperty) $trayProc.Id)))) } 8
+    Check ($null -ne $trayWinAfter) "-Ui secondary launch wakes hidden -Tray window"
 } catch {
     $fail.Add("exception: $($_.Exception.Message) @ line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())")
     Write-Host "  FAIL $($fail[$fail.Count-1])"
 } finally {
+    if ($trayWake -and -not $trayWake.HasExited) { try { Stop-Process -Id $trayWake.Id -Force } catch {} }
+    if ($trayProc -and -not $trayProc.HasExited) { try { Stop-Process -Id $trayProc.Id -Force } catch {} }
     if ($p2 -and -not $p2.HasExited) { try { Stop-Process -Id $p2.Id -Force } catch {} }
     if ($script:w) { try { $script:w.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close() } catch {} }
-    Start-Sleep -Milliseconds 500
+    Start-Sleep -Milliseconds 300
     if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
     $listener.Stop(); $listener.Close(); $server.Dispose()
     Remove-Item $sandbox -Recurse -Force -ErrorAction SilentlyContinue
 }
+$uiWatch.Stop()
 Write-Host ""
-if ($fail.Count) { Write-Host "UI smoke: $($fail.Count) failure(s)"; exit 1 }
-Write-Host "UI smoke: all checks passed"
+if ($fail.Count) { Write-Host ("UI smoke: {0} failure(s) ({1:F2}s)" -f $fail.Count, $uiWatch.Elapsed.TotalSeconds); exit 1 }
+Write-Host ("UI smoke: all checks passed ({0:F2}s)" -f $uiWatch.Elapsed.TotalSeconds)

@@ -6,6 +6,7 @@
 
 $script:Failures = [System.Collections.Generic.List[string]]::new()
 $script:Passed = 0
+$script:SuiteWatch = [Diagnostics.Stopwatch]::StartNew()
 
 function Assert-True([bool]$Condition, [string]$Message) {
     if ($Condition) { $script:Passed++ } else { $script:Failures.Add($Message) }
@@ -22,9 +23,11 @@ function Assert-Throws([scriptblock]$Block, [string]$Pattern, [string]$Message) 
 }
 function Test-Case([string]$Name, [scriptblock]$Body) {
     $before = $script:Failures.Count
+    $sw = [Diagnostics.Stopwatch]::StartNew()
     try { & $Body } catch { $script:Failures.Add("$Name threw: $($_.Exception.Message) @ $($_.InvocationInfo.ScriptLineNumber)") }
+    $sw.Stop()
     $mark = if ($script:Failures.Count -eq $before) { "PASS" } else { "FAIL" }
-    Write-Host ("[{0}] {1}" -f $mark, $Name)
+    Write-Host ("[{0}] ({1,5} ms) {2}" -f $mark, $sw.ElapsedMilliseconds, $Name)
 }
 
 # ---- sandbox ------------------------------------------------------------------
@@ -45,53 +48,120 @@ function Notify-EnvironmentChanged {}
 # These tests exercise config files; never clear the real user's Anthropic environment.
 function Clear-ClaudeUserEnvOverrides {}
 
-# ---- mock relay ---------------------------------------------------------------
-# /good/v1/models  -> 200 model list (needs key "sk-good" or "sk-good2")
-# /bad/v1/models   -> 401
-# /html/v1/models  -> 200 HTML page (address replaced by a landing page)
-# /slow/v1/models  -> sleeps past the client timeout
-$port = Get-Random -Minimum 20000 -Maximum 40000
-$listener = [System.Net.HttpListener]::new()
-$listener.Prefixes.Add("http://127.0.0.1:$port/")
-$listener.Start()
-$serverPs = [powershell]::Create()
-[void]$serverPs.AddScript({
-    param($listener)
-    while ($listener.IsListening) {
-        try { $ctx = $listener.GetContext() } catch { break }
-        $path = $ctx.Request.Url.AbsolutePath
-        $auth = [string]$ctx.Request.Headers["Authorization"]
-        $code = 200; $type = "application/json"
-        if ($path -like "/slow/*") { Start-Sleep -Seconds 4 }
-        # Some relays send no Content-Type at all; that must still parse as JSON.
-        if ($path -like "/notype/*") { $type = $null; $path = "/good/v1/models" }
-        if ($path -like "/html/*") { $type = "text/html"; $body = "<html><body>moved</body></html>" }
-        elseif ($path -like "/bad/*" -or ($path -like "/good/*" -and $auth -notmatch "sk-good")) { $code = 401; $body = '{"error":"invalid key"}' }
-        elseif ($path -like "/quota/v1/models" -or $path -like "/unlim/v1/models") {
-            $body = '{"object":"list","data":[{"id":"gpt-6.2-sol"},{"id":"gpt-6.10-sol"},{"id":"claude-opus-4-10"}]}'
+# ---- concurrent mock relay (C# ThreadPool, zero head-of-line blocking) -------
+# /good/v1/models   -> 200 model list (needs key containing "sk-good")
+# /bad/v1/models    -> 401
+# /rate/v1/models   -> 429
+# /pay/v1/models    -> 402
+# /err500/v1/models -> 500
+# /empty/v1/models  -> 200 empty model list
+# /html/v1/models   -> 200 HTML page (address replaced by a landing page)
+# /slow/v1/models   -> sleeps 2.2s concurrently (tests timeout and parallel batching)
+if (-not ("ApiSwitchTest.MockRelayServer" -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Net;
+using System.Text;
+using System.Threading;
+
+namespace ApiSwitchTest {
+    public sealed class MockRelayServer : IDisposable {
+        private readonly HttpListener _listener = new HttpListener();
+        private readonly Thread _acceptThread;
+        private volatile bool _stopped;
+
+        public MockRelayServer(int port) {
+            _listener.Prefixes.Add("http://127.0.0.1:" + port + "/");
+            _listener.Start();
+            _acceptThread = new Thread(AcceptLoop);
+            _acceptThread.IsBackground = true;
+            _acceptThread.Start();
         }
-        elseif ($path -like "/quota/v1/dashboard/billing/subscription") {
-            $body = '{"object":"billing_subscription","hard_limit_usd":50.0}'
+
+        private void AcceptLoop() {
+            while (!_stopped && _listener.IsListening) {
+                HttpListenerContext ctx;
+                try { ctx = _listener.GetContext(); }
+                catch { break; }
+                ThreadPool.QueueUserWorkItem(HandleRequest, ctx);
+            }
         }
-        elseif ($path -like "/quota/v1/dashboard/billing/usage*") {
-            $body = '{"object":"list","total_usage":1250.0}'
+
+        private static void HandleRequest(object state) {
+            HttpListenerContext ctx = (HttpListenerContext)state;
+            try {
+                string path = ctx.Request.Url.AbsolutePath;
+                string auth = ctx.Request.Headers["Authorization"] ?? "";
+                int code = 200;
+                string contentType = "application/json";
+                string body;
+
+                if (path.Equals("/slow/v1/models", StringComparison.OrdinalIgnoreCase)) {
+                    Thread.Sleep(2200);
+                }
+                if (path.StartsWith("/notype/", StringComparison.OrdinalIgnoreCase)) {
+                    contentType = null;
+                    path = "/good/v1/models";
+                }
+
+                if (path.StartsWith("/html/", StringComparison.OrdinalIgnoreCase)) {
+                    contentType = "text/html";
+                    body = "<html><body>moved</body></html>";
+                } else if (path.StartsWith("/rate/", StringComparison.OrdinalIgnoreCase)) {
+                    code = 429;
+                    body = "{\"error\":\"rate limited\"}";
+                } else if (path.StartsWith("/pay/", StringComparison.OrdinalIgnoreCase)) {
+                    code = 402;
+                    body = "{\"error\":\"insufficient quota\"}";
+                } else if (path.StartsWith("/err500/", StringComparison.OrdinalIgnoreCase)) {
+                    code = 500;
+                    body = "{\"error\":\"internal server error\"}";
+                } else if (path.StartsWith("/empty/", StringComparison.OrdinalIgnoreCase)) {
+                    body = "{\"object\":\"list\",\"data\":[]}";
+                } else if (path.StartsWith("/bad/", StringComparison.OrdinalIgnoreCase) ||
+                           (path.StartsWith("/good/", StringComparison.OrdinalIgnoreCase) && auth.IndexOf("sk-good", StringComparison.OrdinalIgnoreCase) < 0)) {
+                    code = 401;
+                    body = "{\"error\":\"invalid key\"}";
+                } else if (path.Equals("/quota/v1/models", StringComparison.OrdinalIgnoreCase) ||
+                           path.Equals("/unlim/v1/models", StringComparison.OrdinalIgnoreCase)) {
+                    body = "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-6.2-sol\"},{\"id\":\"gpt-6.10-sol\"},{\"id\":\"claude-opus-4-10\"}]}";
+                } else if (path.Equals("/quota/v1/dashboard/billing/subscription", StringComparison.OrdinalIgnoreCase)) {
+                    body = "{\"object\":\"billing_subscription\",\"hard_limit_usd\":50.0}";
+                } else if (path.StartsWith("/quota/v1/dashboard/billing/usage", StringComparison.OrdinalIgnoreCase)) {
+                    body = "{\"object\":\"list\",\"total_usage\":1250.0}";
+                } else if (path.Equals("/unlim/v1/dashboard/billing/subscription", StringComparison.OrdinalIgnoreCase)) {
+                    body = "{\"object\":\"billing_subscription\",\"hard_limit_usd\":100000000}";
+                } else if (path.StartsWith("/unlim/v1/dashboard/billing/usage", StringComparison.OrdinalIgnoreCase)) {
+                    body = "{\"object\":\"list\",\"total_usage\":125.0}";
+                } else if (path.Equals("/good/v1/models", StringComparison.OrdinalIgnoreCase) ||
+                           path.Equals("/slow/v1/models", StringComparison.OrdinalIgnoreCase)) {
+                    body = "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-5.5\"},{\"id\":\"gpt-6-astra\"},{\"id\":\"gpt-6.1-sol\"},{\"id\":\"gpt-6-luna\"},{\"id\":\"gpt-image-2\"},{\"id\":\"codex-auto-review\"},{\"id\":\"claude-opus-5-5\"},{\"id\":\"claude-sonnet-5\"}]}";
+                } else {
+                    code = 404;
+                    body = "{\"error\":\"not found\"}";
+                }
+
+                byte[] bytes = Encoding.UTF8.GetBytes(body);
+                ctx.Response.StatusCode = code;
+                if (contentType != null) ctx.Response.ContentType = contentType;
+                ctx.Response.OutputStream.Write(bytes, 0, bytes.Length);
+                ctx.Response.Close();
+            } catch {
+                try { ctx.Response.Abort(); } catch {}
+            }
         }
-        elseif ($path -like "/unlim/v1/dashboard/billing/subscription") {
-            $body = '{"object":"billing_subscription","hard_limit_usd":100000000}'
+
+        public void Dispose() {
+            _stopped = true;
+            try { _listener.Stop(); } catch {}
+            try { _listener.Close(); } catch {}
         }
-        elseif ($path -like "/unlim/v1/dashboard/billing/usage*") {
-            $body = '{"object":"list","total_usage":125.0}'
-        }
-        elseif ($path -like "/good/v1/models" -or $path -like "/slow/v1/models") {
-            $body = '{"object":"list","data":[{"id":"gpt-5.5"},{"id":"gpt-6-astra"},{"id":"gpt-6.1-sol"},{"id":"gpt-6-luna"},{"id":"gpt-image-2"},{"id":"codex-auto-review"},{"id":"claude-opus-5-5"},{"id":"claude-sonnet-5"}]}'
-        } else { $code = 404; $body = '{"error":"not found"}' }
-        $bytes = [Text.Encoding]::UTF8.GetBytes($body)
-        $ctx.Response.StatusCode = $code
-        if ($type) { $ctx.Response.ContentType = $type }
-        try { $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length); $ctx.Response.Close() } catch {}
     }
-}).AddArgument($listener)
-$serverHandle = $serverPs.BeginInvoke()
+}
+"@
+}
+$port = Get-Random -Minimum 20000 -Maximum 40000
+$mockServer = New-Object ApiSwitchTest.MockRelayServer($port)
 $base = "http://127.0.0.1:$port"
 
 try {
@@ -167,9 +237,13 @@ try {
         Assert-True $nt.ok "response without Content-Type still parsed ($($nt.status): $($nt.error))"
         Assert-Equal "key" (Invoke-ProviderProbe -AppType codex -BaseUrl "$base/good/v1" -ApiKey "sk-wrong").status "wrong key -> key"
         Assert-Equal "key" (Invoke-ProviderProbe -AppType codex -BaseUrl "$base/bad/v1" -ApiKey "sk-good").status "401 -> key"
+        Assert-Equal "quota" (Invoke-ProviderProbe -AppType codex -BaseUrl "$base/rate/v1" -ApiKey "sk-good").status "429 -> quota"
+        Assert-Equal "quota" (Invoke-ProviderProbe -AppType codex -BaseUrl "$base/pay/v1" -ApiKey "sk-good").status "402 -> quota"
+        Assert-Equal "server" (Invoke-ProviderProbe -AppType codex -BaseUrl "$base/err500/v1" -ApiKey "sk-good").status "500 -> server"
+        Assert-Equal "empty" (Invoke-ProviderProbe -AppType codex -BaseUrl "$base/empty/v1" -ApiKey "sk-good").status "empty models -> empty"
         Assert-Equal "url" (Invoke-ProviderProbe -AppType codex -BaseUrl "$base/missing/v1" -ApiKey "k").status "404 -> url"
         Assert-Equal "url" (Invoke-ProviderProbe -AppType codex -BaseUrl "$base/html/v1" -ApiKey "k").status "html -> url"
-        Assert-Equal "url" (Invoke-ProviderProbe -AppType codex -BaseUrl "http://127.0.0.1:1/v1" -ApiKey "k" -TimeoutSec 3).status "refused -> url"
+        Assert-Equal "url" (Invoke-ProviderProbe -AppType codex -BaseUrl "http://127.0.0.1:1/v1" -ApiKey "k" -TimeoutSec 2).status "refused -> url"
         $claude = Invoke-ProviderProbe -AppType claudecode -BaseUrl "$base/good" -ApiKey "sk-good"
         Assert-True $claude.ok "claude path appends /v1"
         Assert-Equal "claude-opus-5-5" $claude.latest "claude latest"
@@ -185,7 +259,7 @@ try {
         Assert-True $qUnlim.ok "unlimited quota relay ok"
         Assert-Equal "无限 (已用 `$1.25)" $qUnlim.quota "unlimited token displays used USD"
 
-        $slow = @(Test-Profiles -ProfileKeys @((Add-KeyProfile -AppType codex -Relay "slow" -BaseUrl "$base/slow/v1" -Group "g" -ApiKey "sk-good").profile_key) -TimeoutSec 2)[0]
+        $slow = @(Test-Profiles -ProfileKeys @((Add-KeyProfile -AppType codex -Relay "slow" -BaseUrl "$base/slow/v1" -Group "g" -ApiKey "sk-good").profile_key) -TimeoutSec 1)[0]
         Assert-Equal "url" $slow.Probe.status "timeout -> url"
         Assert-True ($slow.Probe.error -match "超时") "timeout message"
     }
@@ -193,9 +267,9 @@ try {
     Test-Case "test all: parallel, results saved per key" {
         $keys = @(Read-AllProfiles | ForEach-Object { $_.profile_key })
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        $rows = @(Test-Profiles -ProfileKeys $keys -TimeoutSec 6)
+        $rows = @(Test-Profiles -ProfileKeys $keys -TimeoutSec 4)
         Assert-Equal $keys.Count $rows.Count "one row per key"
-        Assert-True ($sw.ElapsedMilliseconds -lt 7500) "runs in parallel (took $($sw.ElapsedMilliseconds) ms; slow relay alone is 4s)"
+        Assert-True ($sw.ElapsedMilliseconds -lt 3800) "runs in parallel (took $($sw.ElapsedMilliseconds) ms; slow relay alone is 2.2s)"
         $saved = Read-AllProfiles
         Assert-True (@($saved | Where-Object { $null -eq $_.last_test }).Count -eq 0) "every key has a saved result"
         $bad = @($saved | Where-Object { $_.relay -eq "other" })[0]
@@ -376,21 +450,22 @@ try {
         Assert-True ((Get-Content (Join-Path $codexHome "config.toml") -Raw) -match "model_provider") "deleting never touches the live config"
     }
 
-    Test-Case "CLI: list / add / test / test-all / remove" {
+    Test-Case "CLI: version / help / list / add / test / test-all / remove" {
         $script = Join-Path $PSScriptRoot "..\api_provider_switcher.ps1"
         $pwsh = (Get-Process -Id $PID).Path
         $common = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $script, "-CodexHome", $codexHome, "-ClaudeHome", $claudeHome)
-        $out = & $pwsh @common -Version 2>&1 | Out-String
-        Assert-True ($out -match "api_switch 1\.1\.2") "version: $out"
-        $out = & $pwsh @common -Help 2>&1 | Out-String
-        Assert-True ($out -match "-List" -and $out -match "-Tray") "help: $out"
-        $out = & $pwsh @common -App codex -Add -Relay "cli" -BaseUrl "$base/good/v1" -Group "g1" -ApiKey "sk-good" 2>&1 | Out-String
+        # Run read-only -Version and -Help concurrently to cut subprocess startup overhead.
+        $verJob = Start-Job -ScriptBlock { param($exe, $args_) & $exe @args_ -Version 2>&1 | Out-String } -ArgumentList $pwsh, $common
+        $helpOut = & $pwsh @common -Help 2>&1 | Out-String
+        $verOut = Receive-Job $verJob -Wait -AutoRemoveJob
+        Assert-True ($verOut -match "api_switch 1\.1\.2") "version: $verOut"
+        Assert-True ($helpOut -match "-List" -and $helpOut -match "-Tray") "help: $helpOut"
+        # Combine -Add + -Test in one CLI invocation, and -List + -TestAll in one invocation.
+        $out = & $pwsh @common -App codex -Add -Relay "cli" -BaseUrl "$base/good/v1" -Group "g1" -ApiKey "sk-good" -Test "cli/g1" 2>&1 | Out-String
         Assert-True ($out -match "已保存 Codex / cli / g1") "add: $out"
-        $out = & $pwsh @common -App codex -Test "cli/g1" 2>&1 | Out-String
         Assert-True ($out -match "连接正常" -and $out -match "gpt-6\.1-sol") "test: $out"
-        $out = & $pwsh @common -List 2>&1 | Out-String
+        $out = & $pwsh @common -List -TestAll 2>&1 | Out-String
         Assert-True ($out -match "cli" -and $out -match "g1" -and $out -match "正常") "list: $out"
-        $out = & $pwsh @common -TestAll 2>&1 | Out-String
         Assert-True ($out -match "共测试 \d+ 个 Key") "test-all: $out"
         $out = & $pwsh @common -App codex -Remove "cli/g1" 2>&1 | Out-String
         Assert-True ($out -match "已删除 Codex / cli / g1") "remove: $out"
@@ -436,19 +511,52 @@ try {
         Assert-Equal $id1 $id2 "instance id normalizes trailing slash and case"
         Assert-True ($id1.Length -eq 12 -and $id1 -ne $id3) "instance id differs for distinct paths"
     }
-} finally {
-    $listener.Stop(); $listener.Close()
-    $serverPs.Dispose()
-    if ($null -eq $savedRelayKey) { [Environment]::SetEnvironmentVariable("RELAY_API_KEY", $null, "User") }
-    else {
-        $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
-        $k.SetValue("RELAY_API_KEY", $savedRelayKey, [Microsoft.Win32.RegistryValueKind]::String); $k.Close()
+
+    Test-Case "Claude self-check and process tree helpers" {
+        $cp = @(Read-AllProfiles | Where-Object { $_.app_type -eq "claudecode" })[0]
+        Use-Profile $cp | Out-Null
+        $cleanCheck = Invoke-ApiSwitchSelfCheck $cp
+        Assert-True ($cleanCheck.Report -match [regex]::Escape("base_url: $($cp.base_url)")) "claude self-check prints active base_url"
+        Assert-True ($cleanCheck.Report -notmatch "settings\.json 中仍有 ANTHROPIC_API_KEY") "no conflicting key reported when clean"
+
+        $settingsPath = Join-Path $claudeHome "settings.json"
+        $j = Get-Content $settingsPath -Raw | ConvertFrom-Json
+        Set-NoteProperty $j.env "ANTHROPIC_API_KEY" "sk-conflict"
+        $j | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $settingsPath -Encoding utf8
+        $dirtyCheck = Invoke-ApiSwitchSelfCheck $cp
+        Assert-True (-not $dirtyCheck.Ok) "claude self-check fails on conflicting ANTHROPIC_API_KEY"
+        Assert-True ($dirtyCheck.Report -match "settings\.json 中仍有 ANTHROPIC_API_KEY") "conflict reason reported"
+
+        $desktopProc = [pscustomobject]@{ Name = "ChatGPT.exe"; ExecutablePath = "C:\Program Files\WindowsApps\OpenAI.Codex_1.0\app\ChatGPT.exe"; CommandLine = "" }
+        $happyProc = [pscustomobject]@{ Name = "node.exe"; ExecutablePath = "C:\Program Files\nodejs\node.exe"; CommandLine = 'node "C:\Tools\npm\node_modules\happy\dist\index.mjs" daemon start-sync' }
+        $claudeProc = [pscustomobject]@{ Name = "claude.exe"; ExecutablePath = "C:\Tools\claude.exe"; CommandLine = "" }
+        $otherProc = [pscustomobject]@{ Name = "notepad.exe"; ExecutablePath = "C:\Windows\notepad.exe"; CommandLine = "" }
+        Assert-True (Test-CodexDesktopProcess $desktopProc) "detects Codex desktop process"
+        Assert-True (Test-HappyProcess $happyProc) "detects happy daemon process"
+        Assert-True (Test-CodexRelatedProcess $desktopProc) "Codex desktop is Codex-related"
+        Assert-True (Test-ClaudeRelatedProcess $claudeProc) "claude.exe is Claude-related"
+        Assert-True (-not (Test-CodexRelatedProcess $otherProc)) "unrelated process ignored for Codex"
+        Assert-True (-not (Test-ClaudeRelatedProcess $otherProc)) "unrelated process ignored for Claude"
+        Assert-Equal "C:\Tools\npm\node_modules\happy\dist\index.mjs" (Get-HappyMjsPathFromCommandLine $happyProc.CommandLine) "extracts happy mjs path"
+
+        $tree = @(
+            [pscustomobject]@{ ProcessId = 10; ParentProcessId = 1 },
+            [pscustomobject]@{ ProcessId = 20; ParentProcessId = 10 },
+            [pscustomobject]@{ ProcessId = 30; ParentProcessId = 20 },
+            [pscustomobject]@{ ProcessId = 40; ParentProcessId = 99 }
+        )
+        $desc = @(Get-DescendantProcessIds -Processes $tree -RootIds @(10) | Sort-Object)
+        Assert-Equal "10,20,30" ($desc -join ",") "descendant traversal finds full subtree only"
     }
+} finally {
+    if ($mockServer) { $mockServer.Dispose() }
+    Set-UserEnvVarNoBroadcast -Name "RELAY_API_KEY" -Value $savedRelayKey
     Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+$script:SuiteWatch.Stop()
 Write-Host ""
-Write-Host "Passed assertions: $script:Passed"
+Write-Host ("Passed assertions: {0} ({1:F2}s)" -f $script:Passed, $script:SuiteWatch.Elapsed.TotalSeconds)
 if ($script:Failures.Count -gt 0) {
     Write-Host "Failures: $($script:Failures.Count)"
     $script:Failures | ForEach-Object { Write-Host "  - $_" }

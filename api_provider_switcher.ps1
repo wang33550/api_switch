@@ -1271,10 +1271,12 @@ function ConvertTo-ProbeResult {
     } elseif ($Code -ge 200 -and $Code -lt 300) {
         $json = $null
         try { $json = $Body | ConvertFrom-Json } catch {}
-        $items = if ($null -ne $json) { @(if ($json.data) { $json.data } elseif ($json.models) { $json.models }) } else { $null }
-        if ($null -eq $items) {
+        $hasData = $null -ne $json -and $json.PSObject.Properties.Name -contains "data" -and $null -ne $json.data
+        $hasModels = $null -ne $json -and $json.PSObject.Properties.Name -contains "models" -and $null -ne $json.models
+        if (-not $hasData -and -not $hasModels) {
             $result.status = "url"; $result.error = "返回的不是 API 数据，地址可能已被更换"
         } else {
+            $items = if ($hasData) { @($json.data) } else { @($json.models) }
             $ids = @($items | ForEach-Object { if ($_.id) { [string]$_.id } elseif ($_.slug) { [string]$_.slug } } | Where-Object { $_ } | Sort-Object -Unique)
             $result.ok = $true; $result.status = "ok"; $result.models = $ids
             $result.latest = Get-LatestModel $AppType $ids

@@ -51,7 +51,7 @@
   - **DPAPI 本地加密**：保存的 API Key 使用当前 Windows 账户 DPAPI 加密（`api_key_protected`），编辑已有 Key 时默认留空防误改 / 防肩窥；输入框填入新 Key 时可直接点击「测试」验证后再决定是否保存；
   - **无损配置合并 & 原子落盘**：先写临时文件并 `Flush(true)` 刷盘再 `File.Replace` 原子替换，绝不损坏 `config.toml` / `settings.json` 中的 MCP、插件、权限与自定义项；
   - **极速环境变量广播**：直写 `HKCU\Environment` 并使用 500ms 超时的 `SendMessageTimeout` 广播一次，避开 `.NET SetEnvironmentVariable` 遇到未响应窗口卡死 15 秒的通病；
-  - **完整 CLI 与离线测试**：支持纯命令行调用，内置本地 Mock 中转站的 **148 项逻辑断言测试**与 UI 自动化冒烟测试，并接入 GitHub Actions 持续集成（PowerShell 7 + Windows PowerShell 5.1）。
+  - **完整 CLI 与离线测试**：支持纯命令行调用，内置本地并发 Mock 中转站的 **164 项逻辑断言测试**与 UI 自动化冒烟测试，并接入 GitHub Actions 持续集成（PowerShell 7 + Windows PowerShell 5.1）。
 
 ---
 
@@ -95,8 +95,10 @@ pwsh -NoProfile -File $s -Version                                               
 测试全部在临时沙箱目录与本地随机端口 Mock HTTP 服务中执行，**不会读写你的真实配置，也不会访问任何外部网络**：
 
 ```powershell
-pwsh -NoProfile -File .\tests\run-tests.ps1 -NoUi    # 运行逻辑单元测试（无弹窗）
-pwsh -NoProfile -File .\tests\run-tests.ps1          # 运行逻辑测试 + WinForms UI 自动化冒烟测试
+pwsh -NoProfile -File .\tests\run-tests.ps1 -NoUi          # 运行逻辑单元测试（无弹窗）
+pwsh -NoProfile -File .\tests\run-tests.ps1 -BothShells    # 同时在 PS 7 和 PS 5.1 跑逻辑测试 + UI 冒烟
+pwsh -NoProfile -File .\tests\run-tests.ps1 -UiOnly        # 仅运行 WinForms UI 自动化冒烟测试
+pwsh -NoProfile -File .\tests\run-tests.ps1                # 运行逻辑测试 + WinForms UI 自动化冒烟测试
 ```
 
 ---
