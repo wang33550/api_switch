@@ -49,7 +49,7 @@ $script:ToolDir = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
 } else {
     Split-Path -Parent $script:ScriptPath
 }
-$script:AppVersion = "1.1.1"
+$script:AppVersion = "1.1.2"
 function Resolve-Pwsh7Candidates {
     $candidates = @()
     if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
@@ -2112,12 +2112,21 @@ function Start-Ui {
 
     $showEvent = $null
     $showTimer = $null
+    $appContext = $null
+    $form = $null
+    $trayIcon = $null
+    $trayMenu = $null
+    $appIcon = $null
+    $font = $null
+    $boldFont = $null
+    $titleFont = $null
     try {
     $showEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset, $showEventName)
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
     try { [Windows.Forms.Application]::SetUnhandledExceptionMode([Windows.Forms.UnhandledExceptionMode]::CatchException) } catch {}
     [Windows.Forms.Application]::EnableVisualStyles()
+    $appContext = New-Object Windows.Forms.ApplicationContext
 
     $script:profiles = @()
     $script:activeKeys = @{ codex = ""; claudecode = "" }
@@ -2323,15 +2332,16 @@ function Start-Ui {
     $trayMenu.Font = $font
     $trayIcon = New-Object Windows.Forms.NotifyIcon
     $trayIcon.Text = "api_switch - AI 线路切换"
-    if ($appIcon) { $trayIcon.Icon = $appIcon }
+    $trayIcon.Icon = if ($appIcon) { $appIcon } else { [Drawing.SystemIcons]::Application }
     $trayIcon.ContextMenuStrip = $trayMenu
     $trayIcon.Visible = [bool]$StartInTray
 
     function Restore-FromTray {
         $form.ShowInTaskbar = $true
-        $form.Show()
+        if (-not $form.Visible) { $form.Show() }
         if ($form.WindowState -eq "Minimized") { $form.WindowState = "Normal" }
         $form.Activate()
+        $form.BringToFront()
     }
     # ---- helpers --------------------------------------------------------------
     function Show-Error([string]$Title, [string]$Message) {
@@ -2766,7 +2776,10 @@ function Start-Ui {
         [void]$trayMenu.Items.Add($miOpen)
 
         $miExit = New-Object Windows.Forms.ToolStripMenuItem("退出程序")
-        $miExit.add_Click({ $script:forceExit = $true; $form.Close() })
+        $miExit.add_Click({
+            $script:forceExit = $true
+            if ($form.IsHandleCreated) { $form.Close() } else { $appContext.ExitThread() }
+        })
         [void]$trayMenu.Items.Add($miExit)
     }
 
@@ -2791,8 +2804,8 @@ function Start-Ui {
     $btnToTray.add_Click({
         $script:stayInTray = $true
         $trayIcon.Visible = $true
-        $form.ShowInTaskbar = $false
         $form.Hide()
+        $form.ShowInTaskbar = $false
         if (-not $script:trayTipShown) {
             $script:trayTipShown = $true
             try { $trayIcon.ShowBalloonTip(2000, "api_switch", "已缩到系统托盘，右键图标可快速切换线路，双击可恢复主界面。", [Windows.Forms.ToolTipIcon]::Info) } catch {}
@@ -2856,8 +2869,10 @@ function Start-Ui {
         $status.Text = "已启动后台重启+自检。日志: $(Start-BackgroundRestart $p)"
     })
 
-    $form.add_Shown({
-        if ($StartInTray) { $form.Hide() }
+    $script:initStarted = $false
+    function Start-InitialLoad {
+        if ($script:initStarted) { return }
+        $script:initStarted = $true
         Invoke-Background -BusyText "正在加载..." -Arguments @($script:ScriptPath, (Get-CodexHomePath), (Get-ClaudeHomePath)) -Work {
             param($scriptPath, $codexHome, $claudeHome)
             . $scriptPath -LibraryOnly -CodexHome $codexHome -ClaudeHome $claudeHome
@@ -2867,13 +2882,15 @@ function Start-Ui {
             if ($err) { Show-Error "api_switch 初始化失败" $err; return }
             Refresh-Data -Seed
         }
-    })
+    }
+
+    $form.add_Shown({ Start-InitialLoad })
     $form.add_FormClosing({
         if ($script:stayInTray -and -not $script:forceExit -and $_.CloseReason -eq [Windows.Forms.CloseReason]::UserClosing) {
             $_.Cancel = $true
             $trayIcon.Visible = $true
-            $form.ShowInTaskbar = $false
             $form.Hide()
+            $form.ShowInTaskbar = $false
         }
     })
     $showTimer = New-Object Windows.Forms.Timer
@@ -2891,14 +2908,30 @@ function Start-Ui {
         try { if ($appIcon) { $appIcon.Dispose() } } catch {}
         try { $boldFont.Dispose(); $titleFont.Dispose(); $font.Dispose() } catch {}
         try { $script:worker.Dispose() } catch {}
+        try { if ($appContext) { $appContext.ExitThread() } } catch {}
     })
 
     Show-Detail $null
-    [void]$form.ShowDialog()
+    if ($StartInTray) {
+        $trayIcon.Visible = $true
+        Start-InitialLoad
+    } else {
+        $form.Show()
+    }
+    [Windows.Forms.Application]::Run($appContext)
     } finally {
         try { if ($showTimer) { $showTimer.Stop(); $showTimer.Dispose() } } catch {}
         try { if ($showEvent) { $showEvent.Dispose() } } catch {}
         try { if ($script:job) { $script:job.Timer.Stop(); $script:job.Timer.Dispose(); $script:job.Ps.Dispose(); $script:job = $null } } catch {}
+        try { if ($trayIcon) { $trayIcon.Visible = $false; $trayIcon.Dispose() } } catch {}
+        try { if ($trayMenu) { $trayMenu.Dispose() } } catch {}
+        try { if ($appIcon) { $appIcon.Dispose() } } catch {}
+        try { if ($boldFont) { $boldFont.Dispose() } } catch {}
+        try { if ($titleFont) { $titleFont.Dispose() } } catch {}
+        try { if ($font) { $font.Dispose() } } catch {}
+        try { if ($script:worker) { $script:worker.Dispose() } } catch {}
+        try { if ($form) { $form.Dispose() } } catch {}
+        try { if ($appContext) { $appContext.Dispose() } } catch {}
         try { $instanceMutex.ReleaseMutex() } catch {}
         try { $instanceMutex.Dispose() } catch {}
     }

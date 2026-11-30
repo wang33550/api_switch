@@ -87,6 +87,7 @@ $pwsh = @(
 ) | Where-Object { $_ -and (Test-Path $_ -ErrorAction SilentlyContinue) -or $_ -eq "powershell.exe" } | Select-Object -First 1
 $proc = Start-Process $pwsh -ArgumentList @("-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", "`"$script_`"", "-Ui", "-CodexHome", "`"$sandbox\.codex`"", "-ClaudeHome", "`"$sandbox\.claude`"") -PassThru
 $script:procId = $proc.Id
+$p2 = $null
 try {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $script:w = Wait-Until { $A::RootElement.FindFirst($T::Children, (New-Object Windows.Automation.AndCondition((Cond $A::NameProperty "api_switch"), (Cond $A::ProcessIdProperty $proc.Id)))) }
@@ -152,10 +153,24 @@ try {
     Click "删除中转站"; $t = Close-Dialog; Wait-Idle
     Check ($null -eq (Tree-Item "renamed")) "relay deleted"
     Check (@(Get-ChildItem "$sandbox\.codex\api_switch" -Directory -ErrorAction SilentlyContinue).Count -eq 0) "no profile folders left on disk"
+
+    Write-Host "minimize to tray & wake"
+    Click "缩到托盘"
+    $hidden = Wait-Until { -not [Windows.Automation.AutomationElement]::RootElement.FindFirst([Windows.Automation.TreeScope]::Children, (New-Object Windows.Automation.AndCondition((Cond ([Windows.Automation.AutomationElement]::NameProperty) "api_switch"), (Cond ([Windows.Automation.AutomationElement]::ProcessIdProperty) $proc.Id)))) } 5
+    Check ([bool]$hidden) "window hides to tray"
+    Start-Sleep -Seconds 1
+    Check (-not $proc.HasExited) "stays alive in tray"
+    $p2 = Start-Process $pwsh -ArgumentList @("-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", "`"$script_`"", "-Ui", "-CodexHome", "`"$sandbox\.codex`"", "-ClaudeHome", "`"$sandbox\.claude`"") -PassThru
+    $p2Exited = Wait-Until { $p2.HasExited } 8
+    Check ([bool]$p2Exited) "second instance exits via single-instance guard"
+    $woken = Wait-Until { [Windows.Automation.AutomationElement]::RootElement.FindFirst([Windows.Automation.TreeScope]::Children, (New-Object Windows.Automation.AndCondition((Cond ([Windows.Automation.AutomationElement]::NameProperty) "api_switch"), (Cond ([Windows.Automation.AutomationElement]::ProcessIdProperty) $proc.Id)))) } 8
+    Check ($null -ne $woken) "second launch wakes original window from tray"
+    if ($woken) { $script:w = $woken }
 } catch {
     $fail.Add("exception: $($_.Exception.Message) @ line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())")
     Write-Host "  FAIL $($fail[$fail.Count-1])"
 } finally {
+    if ($p2 -and -not $p2.HasExited) { try { Stop-Process -Id $p2.Id -Force } catch {} }
     if ($script:w) { try { $script:w.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close() } catch {} }
     Start-Sleep -Milliseconds 500
     if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }

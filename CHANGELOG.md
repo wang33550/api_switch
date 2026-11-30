@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.2] - 2026-11-30
+
+### Fixed
+- **修复点击「缩到托盘」或 `-Tray` 启动后程序直接退出的严重缺陷**：将主界面消息循环从模态 `Form.ShowDialog()` 改为 `Application.Run(ApplicationContext)`，避免隐藏窗口（`$form.Hide()`）触发 `DialogResult.Cancel` 导致进程销毁托盘图标并退出。
+- **托盘图标保底回退**：`$trayIcon.Icon` 在自定义 GDI 图标不可用时自动回退至 `[Drawing.SystemIcons]::Application`，避免托盘图标不可见。
+- **补充托盘驻留与单实例唤醒自动化测试**：`tests/ui-smoke.ps1` 新增点击「缩到托盘」后校验进程保持常驻，以及二次启动同一配置目录时自动唤醒原窗口的端到端回归测试。
+
 ## [1.1.1] - 2026-11-30
 
 ### Fixed
