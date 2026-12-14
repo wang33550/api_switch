@@ -62,6 +62,12 @@ $script:base = ""
 $script:fakeUserEnv = @{}
 $savedRelayKey = [Environment]::GetEnvironmentVariable("RELAY_API_KEY", "Process")
 [Environment]::SetEnvironmentVariable("RELAY_API_KEY", $null, "Process")
+$savedNoProxy = [Environment]::GetEnvironmentVariable("NO_PROXY", "Process")
+$noProxyItems = @([string]$savedNoProxy -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+foreach ($hostItem in @("127.0.0.1", "localhost")) {
+    if ($noProxyItems -notcontains $hostItem) { $noProxyItems += $hostItem }
+}
+[Environment]::SetEnvironmentVariable("NO_PROXY", ($noProxyItems -join ","), "Process")
 
 # Never broadcast WM_SETTINGCHANGE from tests.
 function Notify-EnvironmentChanged {}
@@ -885,6 +891,7 @@ try {
 } finally {
     if ($mockServer) { $mockServer.Dispose() }
     [Environment]::SetEnvironmentVariable("RELAY_API_KEY", $savedRelayKey, "Process")
+    [Environment]::SetEnvironmentVariable("NO_PROXY", $savedNoProxy, "Process")
     $resolvedSandbox = [IO.Path]::GetFullPath($sandbox)
     if ((Split-Path -Parent $resolvedSandbox) -eq [IO.Path]::GetTempPath().TrimEnd('\','/') -and (Split-Path -Leaf $resolvedSandbox) -match '^api_switch_test_[a-f0-9]{8}$') {
         Remove-Item -LiteralPath $resolvedSandbox -Recurse -Force -ErrorAction SilentlyContinue

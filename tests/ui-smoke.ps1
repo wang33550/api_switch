@@ -147,6 +147,11 @@ function Start-TestWindow([string]$Root, [string]$Mode) {
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.EnvironmentVariables.Remove("RELAY_API_KEY")
+    $noProxyItems = @([string]$start.EnvironmentVariables["NO_PROXY"] -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    foreach ($hostItem in @("127.0.0.1", "localhost")) {
+        if ($noProxyItems -notcontains $hostItem) { $noProxyItems += $hostItem }
+    }
+    $start.EnvironmentVariables["NO_PROXY"] = $noProxyItems -join ","
     [Diagnostics.Process]::Start($start)
 }
 $proc = Start-TestWindow $sandbox "-Ui"

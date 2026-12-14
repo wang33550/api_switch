@@ -892,9 +892,15 @@ function Start-Ui {
 
     function Request-Restart {
         $p = Get-SelectedProfile
+        if (-not $p) { return }
         $q = "将核对 $($p.relay) / $($p.group)，并强制停止匹配的 $(Get-AppDisplayName $p.app_type)、Happy 及其子进程。其他窗口的工作可能中断。请先保存。是否继续？"
         if ([Windows.Forms.MessageBox]::Show((Get-DialogOwner), $q, "重启并自检", "YesNo", "Warning") -ne "Yes") { return }
-        $status.Text = "已启动后台重启+自检。日志: $(Start-BackgroundRestart $p)"
+        try {
+            $log = Start-BackgroundRestart $p
+            Notify-Result "已启动后台重启+自检。日志: $log" "" $true
+        } catch {
+            Show-Error "重启并自检失败" $_.Exception.Message
+        }
     }
 
     function Add-MenuItem([string]$Label,[scriptblock]$Handler,[bool]$Enabled=$true,[bool]$Checked=$false,[string]$Id="") {
