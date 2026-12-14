@@ -91,6 +91,8 @@ namespace ApiSwitch {
                         g.DrawLine(p,3,17,12,17);g.DrawEllipse(p,12,14,6,6);g.DrawLine(p,18,17,21,17);break;
                     case "check":
                         g.DrawEllipse(p,3,3,18,18);g.DrawLine(p,8,12,11,15);g.DrawLine(p,11,15,16,9); break;
+                    case "alert":
+                        g.DrawEllipse(p,3,3,18,18);g.DrawLine(p,12,7,12,13);g.DrawLine(p,12,16,12,16.5f);break;
                     case "delete":
                         g.DrawLine(p,3,6,21,6);g.DrawLine(p,9,3,15,3);g.DrawLine(p,6,6,7,21);
                         g.DrawLine(p,18,6,17,21);g.DrawLine(p,7,21,17,21);g.DrawLine(p,10,10,10,17);g.DrawLine(p,14,10,14,17);break;
@@ -139,6 +141,9 @@ namespace ApiSwitch {
                 case "primary":
                     bg = Ui.C(pressed ? "#005B54" : hot ? "#006B60" : "#00796E");
                     fg = Color.White; border = Color.Transparent; break;
+                case "destructive":
+                    bg = Ui.C(hot ? "#9D293B" : "#B93646");
+                    fg = Color.White; border = Color.Transparent; break;
                 case "side": case "bottom":
                     fg = Color.White; bg = Ui.C(hot ? "#304860" : Kind=="side" ? "#20334B" : "#132136");
                     border = Ui.C(Kind=="side" ? "#364B62" : "#304158"); break;
@@ -148,7 +153,7 @@ namespace ApiSwitch {
                 case "test":
                     bg = Ui.C(hot ? "#D6F4EC" : "#E8F8F4"); fg = Ui.Teal; border = Color.Transparent;break;
             }
-            if(Ui.Dark && Kind!="side" && Kind!="bottom" && Kind!="primary") {
+            if(Ui.Dark && Kind!="side" && Kind!="bottom" && Kind!="primary" && Kind!="destructive") {
                 bg = hot ? Ui.C("#304761") : Kind=="test" ? Ui.C("#194349") : Ui.White;
                 if(Kind=="outline") border=Ui.Line;
             }
@@ -166,6 +171,125 @@ namespace ApiSwitch {
             start += icon+gap;
             Ui.Write(g,faceText,Font,fg,new Rectangle(start,0,Width-start-2,Height));
             if(Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g,Rectangle.Inflate(ClientRectangle,-4,-4),fg,bg);
+        }
+    }
+
+    // Shared by the editor, the hidden tray and the separate restart worker.
+    public sealed class Notice : Form {
+        readonly float scale;
+        readonly Font heading;
+        int U(int n) { return (int)Math.Round(n*scale); }
+        ActionButton AddButton(string label,string icon,string kind,int x,int y,int width) {
+            ActionButton b=new ActionButton(label,icon,kind){BackColor=Ui.White};
+            b.SetBounds(x,y,width,U(38));
+            Controls.Add(b);
+            return b;
+        }
+        public Notice(string title,string route,string message,string tone,string confirm,string dismiss,string details) {
+            AutoScaleMode=AutoScaleMode.None;
+            using(Graphics g=Graphics.FromHwnd(IntPtr.Zero)) scale=g.DpiX/96f;
+            Font=new Font("Microsoft YaHei UI",U(14),FontStyle.Regular,GraphicsUnit.Pixel);
+            heading=new Font("Microsoft YaHei UI",U(20),FontStyle.Bold,GraphicsUnit.Pixel);
+            Text="API Switch";
+            ShowIcon=MaximizeBox=MinimizeBox=false;
+            FormBorderStyle=FormBorderStyle.FixedDialog;
+            BackColor=Ui.White; ForeColor=Ui.Ink;
+            Rectangle area=Screen.FromPoint(Cursor.Position).WorkingArea;
+            int pad=U(24),w=Math.Min(U(520),area.Width-U(32)),inside=w-2*pad;
+            bool danger=tone=="error", warn=tone=="warning", choice=!String.IsNullOrEmpty(confirm);
+            Color accent=danger ? Ui.Failure : warn ? Ui.C(Ui.Dark ? "#F7C676":"#A45B09") : Ui.Teal;
+            Color tint=danger ? Ui.C(Ui.Dark ? "#462B39":"#FDECEE") : warn ? Ui.C(Ui.Dark ? "#44382B":"#FFF3DC") : Ui.C(Ui.Dark ? "#194349":"#DCF5EE");
+            string glyph=danger || warn ? "alert" : tone=="info" ? "pulse" : "check";
+            Paint+=delegate(object s,PaintEventArgs e) {
+                Ui.Box(e.Graphics,new Rectangle(pad,pad,U(44),U(44)),U(13),tint,Color.Transparent);
+                Ui.Icon(e.Graphics,glyph,accent,pad+U(9),pad+U(9),U(26));
+            };
+            bool subtitle=!String.IsNullOrEmpty(route);
+            int x=pad+U(58);
+            Label name=new Label{Font=heading,Text=title,UseMnemonic=false,AutoEllipsis=true,TextAlign=ContentAlignment.MiddleLeft};
+            name.SetBounds(x,pad+(subtitle ? -U(4):U(5)),w-x-pad,U(33)); Controls.Add(name);
+            if(subtitle) {
+                Label sub=new Label{Text=route,UseMnemonic=false,ForeColor=Ui.Muted,AutoEllipsis=true};
+                sub.SetBounds(x,pad+U(28),w-x-pad,U(23)); Controls.Add(sub);
+            }
+            int y=pad+U(44)+U(22);
+            if(!String.IsNullOrEmpty(message)) {
+                int textW=inside-U(30);
+                string[] rows=message.Replace("\r\n","\n").Split('\n');
+                int[] heights=new int[rows.Length];
+                int height=0;
+                for(int i=0;i<rows.Length;i++) {
+                    heights[i]=rows[i].Length==0 ? U(6) : TextRenderer.MeasureText(rows[i],Font,new Size(textW,Int32.MaxValue),
+                        TextFormatFlags.WordBreak|TextFormatFlags.NoPrefix|TextFormatFlags.TextBoxControl).Height+U(9);
+                    height+=heights[i];
+                }
+                if(height>U(168) || message.Length>320) {
+                    details=message+(String.IsNullOrEmpty(details) ? "" : "\r\n\r\n"+details);
+                    message="";
+                } else {
+                    Surface block=new Surface{BackColor=Ui.White,Fill=Ui.Canvas,Stroke=Color.Transparent,Radius=U(10)};
+                    block.SetBounds(pad,y,inside,height+U(22)); Controls.Add(block);
+                    int offset=U(11);
+                    for(int i=0;i<rows.Length;i++) {
+                        Label line=new Label{BackColor=Ui.Canvas,Text=rows[i],UseMnemonic=false,TextAlign=ContentAlignment.MiddleLeft};
+                        line.SetBounds(U(15),offset,textW,heights[i]); block.Controls.Add(line);
+                        offset+=heights[i];
+                    }
+                    y+=block.Height+U(20);
+                }
+            }
+            int closedY=y;
+            bool hasDetails=!String.IsNullOrEmpty(details);
+            bool expanded=hasDetails && String.IsNullOrEmpty(message);
+            int extra=Math.Max(U(90),Math.Min(U(246),area.Height-closedY-U(130)));
+            ActionButton safe=AddButton(dismiss,"","primary",w-pad-U(128),y,U(128));
+            safe.DialogResult=DialogResult.Cancel;
+            AcceptButton=CancelButton=safe;
+            ActiveControl=safe;
+            ActionButton action=null;
+            if(choice) {
+                action=AddButton(confirm,confirm=="重启并自检" ? "reload" : "",danger ? "destructive":"outline",safe.Left-U(152),y,U(142));
+                action.DialogResult=DialogResult.OK;
+            }
+            if(hasDetails) {
+                Surface panel=new Surface{BackColor=Ui.White,Fill=Ui.Canvas,Radius=U(10)};
+                panel.SetBounds(pad,y,inside,extra-U(18)); Controls.Add(panel);
+                TextBox report=new TextBox{Multiline=true,ReadOnly=true,WordWrap=true,ScrollBars=ScrollBars.Vertical,
+                    BackColor=Ui.Canvas,ForeColor=Ui.Ink,BorderStyle=BorderStyle.None,AccessibleName="详细报告",Text=details};
+                report.SetBounds(U(12),U(12),inside-U(24),panel.Height-U(24)); panel.Controls.Add(report);
+                panel.Visible=expanded;
+                if(expanded) y+=extra;
+                else {
+                    ActionButton toggle=AddButton("查看详情","right","plain",pad-U(6),y,U(108));
+                    toggle.Click+=delegate {
+                        expanded=!expanded;
+                        int next=closedY+(expanded ? extra : 0);
+                        toggle.Text=expanded ? "收起详情":"查看详情";
+                        toggle.Glyph=expanded ? "down":"right";
+                        toggle.Top=safe.Top=next;
+                        if(action!=null) action.Top=next;
+                        panel.Visible=expanded;
+                        ClientSize=new Size(w,next+U(60));
+                        Rectangle work=Screen.FromControl(this).WorkingArea;
+                        Top=Math.Max(work.Top,Math.Min(Top,work.Bottom-Height));
+                    };
+                }
+            }
+            safe.Top=y;
+            if(action!=null) action.Top=y;
+            ClientSize=new Size(w,y+U(60));
+        }
+        public static bool Ask(Form owner,string title,string route,string message,string tone,string confirm,string dismiss,string details) {
+            using(Notice n=new Notice(title,route,message,tone,confirm,dismiss,details)) {
+                n.ShowInTaskbar=owner==null;
+                n.StartPosition=owner==null ? FormStartPosition.CenterScreen:FormStartPosition.CenterParent;
+                return n.ShowDialog(owner)==DialogResult.OK;
+            }
+        }
+        public static void SetTheme(bool dark) { Ui.SetTheme(dark); }
+        protected override void Dispose(bool disposing) {
+            if(disposing) { heading.Dispose(); Font.Dispose(); }
+            base.Dispose(disposing);
         }
     }
 
@@ -295,7 +419,7 @@ namespace ApiSwitch {
         public readonly Label Status;
         public readonly TextBox Relay, BaseUrl, Group, Secret;
         public readonly ComboBox App, Model;
-        public readonly ActionButton TestAll, Reload, Eye, Test, Save, UseKey, CancelEdit;
+        public readonly ActionButton TestAll, Reload, Eye, Test, Save, UseKey, CancelEdit, Restart;
         public TreeView Tree { get { return routes; } }
 
         private int U(int n) { return (int)Math.Round(n*scale); }
@@ -487,7 +611,9 @@ namespace ApiSwitch {
             Status.TextChanged+=delegate{tips.SetToolTip(Status,Status.Text);};
             CancelEdit=ButtonOn(footer,"取消","","outline");
             Save=ButtonOn(footer,"保存","","outline");
-            UseKey=ButtonOn(footer,"切换到此线路","swap","primary");
+            UseKey=ButtonOn(footer,"切换线路","swap","primary");
+            Restart=ButtonOn(footer,"重启并自检","reload","outline");
+            tips.SetToolTip(Restart,"重启前会再次确认。不会重复写入客户端配置。");
             tips.SetToolTip(Save,"只保存到线路列表，不改动客户端配置");
             sidebar.SizeChanged+=delegate{ ArrangeSide(); };
             main.SizeChanged+=delegate{ ArrangeMain(); };
@@ -527,11 +653,13 @@ namespace ApiSwitch {
             Save.Visible=CancelEdit.Visible=changed;
             Save.Enabled=CancelEdit.Enabled=!busy;
             CancelEdit.Text=adding ? "取消" : "撤销";
-            UseKey.Visible=canApply;
-            UseKey.Enabled=!busy && action!="当前线路";
+            bool currentRoute=canApply && action==Restart.Text;
+            Restart.Visible=currentRoute;
+            Restart.Enabled=currentRoute && !busy;
+            UseKey.Visible=canApply && !currentRoute;
+            UseKey.Enabled=!busy && !currentRoute;
             UseKey.Text=switching ? "正在切换…" : action;
-            UseKey.Glyph=action=="当前线路" ? "check" : "swap";
-            tips.SetToolTip(UseKey,action=="当前线路" ? "可在「更多」中重新应用" : action);
+            tips.SetToolTip(UseKey,changed ? "保存分组并切换到这条线路，成功后可选择是否重启" : "写入客户端配置，成功后可选择是否重启");
             badge=dirty ? "未保存" : pending ? "待应用" : "当前配置";
             current.AccessibleName=badge;
             tips.SetToolTip(current,dirty ? "尚未保存，撤销可恢复原值" : pending ? "已保存，尚未写入客户端" : "与已写入的配置匹配，现有会话可能需要重启。");
@@ -554,7 +682,7 @@ namespace ApiSwitch {
             foreach(Field f in fields) {
                 f.Label.ForeColor=Ui.Muted; f.Frame.BackColor=Ui.White; f.Frame.Stroke=Ui.Line; f.Input.ForeColor=Ui.Ink;
             }
-            foreach(ActionButton b in new ActionButton[]{Options,Test,First,Save,CancelEdit,Eye,UseKey,Details})b.BackColor=Ui.White;
+            foreach(ActionButton b in new ActionButton[]{Options,Test,First,Save,CancelEdit,Eye,UseKey,Details,Restart})b.BackColor=Ui.White;
             More.BackColor=Ui.Canvas;
             notes.ForeColor=Ui.Muted;
             TintReport();
@@ -696,7 +824,7 @@ namespace ApiSwitch {
             int right=w-U(26), left=U(26);
             bool adding=mode=="new-key" || mode=="new-relay";
             if(mode=="key" || adding){
-                right-=U(151); UseKey.SetBounds(right,U(17),U(151),U(40));right-=U(10);
+                right-=U(151); UseKey.SetBounds(right,U(17),U(151),U(40));Restart.Bounds=UseKey.Bounds;right-=U(10);
             }
             if(dirty || adding){
                 right-=U(80); Save.SetBounds(right,U(17),U(80),U(40));right-=U(10);

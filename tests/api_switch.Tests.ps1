@@ -76,6 +76,7 @@ function Set-UserEnvVarNoBroadcast([string]$Name, [string]$Value) { $script:fake
 # These tests exercise config files; never clear the real user's Anthropic environment.
 function Clear-ClaudeUserEnvOverrides {}
 function Start-Process { throw 'Real process start is disabled in logic tests' }
+function Start-RestartWorker { throw 'Real restart is disabled in logic tests' }
 function Stop-Process { throw 'Real process stop is disabled in logic tests' }
 
 # ---- concurrent mock relay (C# ThreadPool, zero head-of-line blocking) -------
@@ -724,6 +725,28 @@ try {
         Assert-Equal 'gpt-6.3-astra' (Read-CodexCurrent).model 'newer model remains configured'
     }
 
+    Test-Case "restart summary separates process details and flags failed stops" {
+        $p = Add-KeyProfile codex sample "$base/good/v1" work sk-good gpt-6.2-sol
+        $applied = Use-Profile $p
+        $capture = @{}
+        function Start-RestartWorker([string[]]$Arguments) { $capture.Args = $Arguments }
+        [void](Start-BackgroundRestart $p -SelectionRevision $applied.SelectionRevision)
+        Assert-True ($capture.Args -contains $applied.SelectionRevision -and $capture.Args -contains '-STA' -and $capture.Args -contains $p.profile_key) "worker receives the confirmed route and revision"
+        $fixture = [pscustomobject]@{Name='codex.exe'; CommandLine='codex app-server'; ProcessId=710000; ParentProcessId=0}
+        function Get-CimInstance { $fixture }
+        function Get-Process { if ($stillRunning) { $fixture } }
+        $stillRunning = $false
+        $result = Invoke-BackgroundRestartUnlocked codex $p.profile_key
+        Assert-True ($result.Ok -and $result.Summary -match "已停止 1 个" -and $result.Route -match 'sample / work') "restart identifies target and process count"
+        Assert-True ($result.Summary -notmatch '710000' -and $result.Text -match '710000') "PID list only in full details"
+        $stillRunning = $true
+        $result = Invoke-BackgroundRestartUnlocked codex $p.profile_key
+        Assert-True (!$result.Ok -and $result.Summary -match "未退出") "surviving process is not a successful restart"
+        $fixture = $null
+        $result = Invoke-BackgroundRestartUnlocked codex $p.profile_key
+        Assert-True ($result.Ok -and $result.Summary -match "未发现") "no processes to stop"
+    }
+
     Test-Case "relay update rolls back every profile on an error" {
         Add-KeyProfile codex station "$base/good/v1" one sk-good | Out-Null
         Add-KeyProfile codex station "$base/good/v1" two sk-good2 | Out-Null
@@ -793,6 +816,7 @@ try {
         Use-Profile $a | Out-Null
         Use-Profile $b | Out-Null
         Assert-Throws {Assert-RestartRevision $b $revision} '过期' 'a previous visit to the same group is stale'
+        Assert-Throws {Start-BackgroundRestart $b -SelectionRevision $revision} '过期' 'old dialog cannot restart a revisited group'
         Remove-Item -LiteralPath (Get-SelectionStatePath codex)
         Assert-Equal 2 @(Ensure-SeededStore).Count 'no third duplicate'
         Assert-Equal '' (Get-ActiveProfileKey (Read-AllProfiles) codex) 'ambiguous group is not guessed'
@@ -816,12 +840,23 @@ try {
         Assert-Equal 'retain' (Get-Content -LiteralPath $note) 'user notes preserved'
     }
 
+    Test-Case "desktop: saved key change stays pending when a sibling matches the old key" {
+        $a = Add-KeyProfile codex shared "$base/good/v1" first fixture gpt-5.5
+        $b = Add-KeyProfile codex shared "$base/good/v1" second fixture gpt-5.5
+        Use-Profile $b | Out-Null
+        Update-KeyProfile $b.profile_key second replacement gpt-5.5 | Out-Null
+        $snapshot = Get-DesktopSnapshot
+        Assert-Equal $a.profile_key $snapshot.Active.codex "other profile matches the unchanged client"
+        Assert-Equal $b.profile_key $snapshot.Pending.codex "saved replacement still needs applying"
+    }
+
     Test-Case "desktop: save, apply the exact edit, model drift and stale editor" {
         $edit = [pscustomobject]@{Mode="new-relay";App="codex";Relay="office";BaseUrl="$base/good/v1";Group="work";ApiKey="sk-good";Model="gpt-5.5"}
         $r = Submit-DesktopEdit $edit $true
         Assert-True $r.Applied "created and applied"
         $snap = Get-DesktopSnapshot
         Assert-Equal $r.Sel.Key $snap.Active.codex "new profile active"
+        Assert-True ($r.SelectionRevision -and $r.SelectionRevision -ceq $snap.Revisions.codex) "apply returns the selection revision written under the lock"
         Assert-Equal "gpt-5.5" $snap.Model "applied pinned model"
         Assert-True (!$snap.Pending.codex) "clean after apply"
         $p = $snap.Profiles[0]
@@ -839,6 +874,7 @@ try {
         $edit.Model = ""; $edit.ApiKey = "sk-invalid"
         $r = Submit-DesktopEdit $edit $true
         Assert-True (!$r.Applied -and $r.Error -match "已保存") "rejected application keeps the saved edit"
+        Assert-True (!$r.SelectionRevision) "failed application cannot prompt for restart"
         Assert-Equal "gpt-6.1-sol" (Read-CodexCurrent).model "rejected application leaves old config"
         $snap = Get-DesktopSnapshot
         Assert-True (!$snap.Active.codex -and $snap.Pending.codex -eq $p.profile_key) "pending alone never considered applied"
@@ -861,10 +897,11 @@ try {
         $samples = @([pscustomobject]@{app_type="codex";profile_key="last"},[pscustomobject]@{app_type="claudecode";profile_key="other"},[pscustomobject]@{app_type="codex";profile_key="first"})
         $recent = @(Get-RecentRoutes $samples $prefs.Recent codex last)
         Assert-True ($recent.Count -eq 1 -and $recent[0].profile_key -eq "first") "previous route skips deleted, current and other app"
-        Assert-Equal "当前线路" (Get-RouteAction $false $true $false $false) "current"
+        Assert-Equal "重启并自检" (Get-RouteAction $false $true $false $false) "current"
         Assert-Equal "应用更改" (Get-RouteAction $false $true $true $false) "pending"
-        Assert-Equal "保存并应用" (Get-RouteAction $true $true $true $false) "dirty takes priority"
-        Assert-Equal "切换到此线路" (Get-RouteAction $false $false $false $false) "switch"
+        Assert-Equal "保存并切换" (Get-RouteAction $true $true $true $false) "dirty takes priority"
+        Assert-Equal "保存并切换" (Get-RouteAction $false $false $false $true) "new route"
+        Assert-Equal "切换线路" (Get-RouteAction $false $false $false $false) "switch"
     }
 
     Test-Case "desktop: latency samples are bounded, per-key and invalidated by address changes" {

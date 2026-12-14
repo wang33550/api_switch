@@ -37,6 +37,7 @@
         ProfileKey = $Profile.profile_key
         Model = $model
         Note = $note
+        SelectionRevision = ""
     }
 }
 
@@ -67,7 +68,9 @@ function Use-Profile {
             }
         }
         $result = Invoke-UseProfileUnlocked $Profile $probe
-        try { Save-SelectionState $result.AppType $result.ProfileKey -ModelPolicy $Profile.model }
+        try {
+            $result.SelectionRevision = Save-SelectionState $result.AppType $result.ProfileKey -ModelPolicy $Profile.model -PassThru
+        }
         catch {
             $warning = "配置已写入，但无法保存分组选择标记。当前配置可继续使用，请修复 api_switch 存档目录的写入权限。"
             $result.Note = if ($result.Note) { $result.Note + " " + $warning } else { $warning }

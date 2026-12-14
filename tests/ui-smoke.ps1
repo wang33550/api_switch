@@ -36,8 +36,8 @@ function Wait-Idle {
 }
 function Btn([string]$name) { All $script:w $CT::Button | Where-Object { $_.Current.Name -eq $name -and -not $_.Current.IsOffscreen } | Select-Object -First 1 }
 Add-Type -AssemblyName System.Windows.Forms
-Add-Type -Namespace W -Name N -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr hDlg, int nIDDlgItem);'
-# BM_CLICK is posted, not sent: UIA Invoke would block while the handler shows a modal MessageBox.
+Add-Type -Namespace W -Name N -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);'
+# Post BM_CLICK so modal dialogs don't block the test driver.
 function Click([string]$name) {
     $b = Btn $name; if (-not $b) { throw "button '$name' not found" }
     [void][W.N]::PostMessage([IntPtr]$b.Current.NativeWindowHandle, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
@@ -50,10 +50,18 @@ function Find-MenuEntry([string]$name) {
         if ($item) { return $item }
     }
 }
+function Open-MenuEntry([string]$button, [string]$entry) {
+    # A system focus change can dismiss the popup between the click and UIA lookup.
+    foreach ($attempt in 1..3) {
+        [void][W.N]::SetForegroundWindow([IntPtr]$script:w.Current.NativeWindowHandle)
+        Click $button
+        $item = Wait-Until { Find-MenuEntry $entry } 3
+        if ($item) { return $item }
+    }
+    throw "missing menu entry $button / $entry"
+}
 function Choose-Menu([string]$button, [string]$entry) {
-    Click $button
-    $item = Wait-Until { Find-MenuEntry $entry } 4
-    if (!$item) { throw "missing menu entry $button / $entry" }
+    $item = Open-MenuEntry $button $entry
     $item.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     Start-Sleep -Milliseconds 170
 }
@@ -77,20 +85,20 @@ function Select-Node([string]$prefix) {
     $n.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select(); Start-Sleep -Milliseconds 150
 }
 function Close-Dialog {
-    # Returns the MessageBox text, then clicks OK / Yes (or No when -No is set) via Win32 GetDlgItem + BM_CLICK.
-    param([switch]$No)
+    param([switch]$No, [string]$Action, [switch]$Expand)
     $d = Wait-Until { $script:w.FindFirst([Windows.Automation.TreeScope]::Children, (Cond ([Windows.Automation.AutomationElement]::ControlTypeProperty) ([Windows.Automation.ControlType]::Window))) }
     if (-not $d) { throw "expected application dialog did not open" }
     Start-Sleep -Milliseconds 150
-    $text = (@($d.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) |
-        ForEach-Object { $_.Current.Name } | Where-Object { $_ -and $_ -notmatch '^(确定|是\(Y\)|否\(N\)|OK|Yes|No)$' }) -join " "
-    $hDlg = [IntPtr]$d.Current.NativeWindowHandle
-    $ids = if ($No) { @(7, 2, 1) } else { @(1, 6, 2) }
-    $hBtn = [IntPtr]::Zero
-    foreach ($id in $ids) {
-        $cand = [W.N]::GetDlgItem($hDlg, $id)
-        if ($cand -ne [IntPtr]::Zero) { $hBtn = $cand; break }
+    if ($Expand) {
+        Check (@(All $d $CT::Edit).Count -eq 0) "report initially collapsed"
+        Click "查看详情"
     }
+    $text = (@(All $d $CT::Text | ForEach-Object { $_.Current.Name }) +
+        @(All $d $CT::Edit | ForEach-Object { $_.GetCurrentPropertyValue([Windows.Automation.ValuePattern]::ValueProperty) })) -join " "
+    $choices = if ($Action) { @($Action) } elseif ($No) { @("继续编辑","取消","知道了") } else { @("确认删除","关闭","知道了") }
+    $button = All $d $CT::Button | Where-Object { $_.Current.Name -in $choices -and !$_.Current.IsOffscreen -and $_.Current.NativeWindowHandle } | Select-Object -First 1
+    if (!$button) { throw "missing dialog action ($choices) in '$text'" }
+    $hBtn = [IntPtr]$button.Current.NativeWindowHandle
     if ($hBtn -eq [IntPtr]::Zero) { throw "dialog button not found ($text)" }
     [void][W.N]::PostMessage($hBtn, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
     [void](Wait-Until { -not $script:w.FindFirst([Windows.Automation.TreeScope]::Children, (Cond ([Windows.Automation.AutomationElement]::ControlTypeProperty) ([Windows.Automation.ControlType]::Window))) } 5)
@@ -129,7 +137,11 @@ function Notify-EnvironmentChanged {}
 function Get-SwitchUserValue([string]$Name) { [Environment]::GetEnvironmentVariable($Name,"Process") }
 function Set-UserEnvVarNoBroadcast([string]$Name,[string]$Value) { [Environment]::SetEnvironmentVariable($Name,$Value,"Process") }
 function Clear-ClaudeUserEnvOverrides {}
-function Start-BackgroundRestart { throw "Restart disabled in UI test" }
+function Start-BackgroundRestart($Profile, $SelectionRevision) {
+    if (!$SelectionRevision) { throw "Missing selection revision" }
+    Assert-RestartRevision $Profile $SelectionRevision
+    Set-Content -LiteralPath (Join-Path (Get-ApiSwitchRoot) 'restart-test.txt') -Value $Profile.group
+}
 '@
 [IO.File]::AppendAllText((Join-Path $sandbox 'src\Window.ps1'),$overrides)
 
@@ -214,17 +226,16 @@ try {
     Write-Host "edit key"
     Select-Node "team"
     Check (@(All $script:w $CT::Text | Where-Object { $_.Current.Name -eq "Key 失效" }).Count -gt 0) "failure shown in test details"
-    Click "切换到此线路"; $t = Close-Dialog -No; Wait-Idle
+    Click "切换线路"; $t = Close-Dialog -No; Wait-Idle
     Check ($t -match '未切换供应商' -and !(Test-Path -LiteralPath "$sandbox\.codex\config.toml")) "401 leaves the active configuration unchanged"
-    Click "更多"
-    $restart = Find-MenuEntry "重启并自检"
+    $restart = Open-MenuEntry "更多" "重启并自检"
     Check ($restart -and !$restart.Current.IsEnabled) "inactive profile cannot restart"
     (Find-MenuEntry "收藏置顶").GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     Start-Sleep -Milliseconds 180
     Check ($null -eq (Btn "保存")) "no save button until modified"
     $e = @(Edits)   # group, key, model
     Set-Edit $e[0] "draft"
-    Check ($null -ne (Btn "保存并应用") -and $null -ne (Btn "撤销")) "dirty actions"
+    Check ($null -ne (Btn "保存并切换") -and $null -ne (Btn "撤销")) "dirty actions"
     Click "刷新"; $t = Close-Dialog -No; Wait-Idle
     Check ($t -match "未保存|尚未保存" -and $null -ne (Btn "撤销")) "cancel refresh keeps draft"
     Click "撤销"
@@ -247,14 +258,27 @@ try {
     Set-Edit $search ""
     $e = @(Edits)
     Set-Edit $e[0] "team-applied"
-    Click "保存并应用"; Wait-Idle
+    $restartFile = "$sandbox\.codex\api_switch\restart-test.txt"
+    Click "保存并切换"; $t = Close-Dialog -Action "仅修改配置"; Wait-Idle
+    Check ($t -match '新配置已写入' -and $t -match 'team-applied' -and !(Test-Path $restartFile)) "save and apply offers configuration only"
     Check ($null -ne (Tree-Item "● team-applied") -and (Test-Path -LiteralPath "$sandbox\.codex\config.toml")) "save and apply the current draft"
-    $current = Btn "当前线路"
-    Check ($current -and !$current.Current.IsEnabled) "active route cannot be redundantly switched"
+    Check ((Btn "重启并自检").Current.IsEnabled -and !(Btn "切换线路")) "active route shows direct restart"
+    Click "重启并自检"; $t = Close-Dialog -No; Wait-Idle
+    Check ($t -match '强制停止' -and !(Test-Path $restartFile)) "cancel manual restart"
+    Choose-Menu "更多" "配置自检"; $t = Close-Dialog -Expand; Wait-Idle
+    Check ($t -match 'base_url' -and $t -notmatch 'sk-good') "expand self-check without secret"
+    $e = @(Edits)
+    Set-Edit $e[1] "sk-good-replacement"
+    Click "保存"; Wait-Idle
+    Check ((Btn "应用更改").Current.IsEnabled -and !(Btn "重启并自检")) "saved changes must be applied before restart"
+    Click "应用更改"; $t = Close-Dialog -Action "仅修改配置"; Wait-Idle
+    Check ((Btn "重启并自检").Current.IsEnabled -and !(Test-Path $restartFile)) "applying pending changes restores restart action"
     Select-Node "plus"
-    Click "切换到此线路"; Wait-Idle
-    Check ($null -ne (Tree-Item "● plus")) "switch without a restart prompt"
-    Choose-Menu "更多" "切回上一条"; Wait-Idle
+    Check (!(Btn "重启并自检")) "inactive route hides restart"
+    Click "切换线路"; $t = Close-Dialog -Action "重启并自检"; Wait-Idle
+    Check ($null -ne (Tree-Item "● plus") -and (Get-Content $restartFile) -eq 'plus') "switch with explicit simulated restart"
+    Choose-Menu "更多" "切回上一条"; $t = Close-Dialog -Action "仅修改配置"; Wait-Idle
+    Check ((Get-Content $restartFile) -eq 'plus') "switch back keeps existing processes"
     Check ($null -ne (Tree-Item "● team-applied")) "return to previous route"
     Choose-Menu "设置" "深色模式"
     $prefs = Get-Content -LiteralPath "$sandbox\.codex\api_switch\desktop.json" -Raw -Encoding UTF8 | ConvertFrom-Json

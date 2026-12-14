@@ -97,6 +97,7 @@ function Invoke-ApiSwitchSelfCheck {
     }
     [pscustomobject]@{
         Ok = $ok
+        Summary = if ($ok) { "已写入的配置与所选分组一致。现有会话的实际请求线路仍需在客户端确认。" } else { $issues[0] }
         RestartSuggested = ($staleRuntime.Count -gt 0)
         Report = ($lines -join "`r`n")
     }
@@ -453,7 +454,7 @@ function Invoke-BackgroundRestartUnlocked {
     $lines += (Sync-ProcessEnvironmentForProfile $profile)
     Write-TextUtf8NoBom $log (($lines -join [Environment]::NewLine) + [Environment]::NewLine)
 
-    $before = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    $before = @(Get-CimInstance Win32_Process -ErrorAction Stop)
     $desktopWasRunning = $appNorm -eq "codex" -and @($before | Where-Object { Test-CodexDesktopProcess $_ }).Count -gt 0
     $happyInfo = Get-HappyDaemonStartInfo $before
     $resurrectorLine = if ($happyInfo.WasRunning) { Start-HappyResurrector -Profile $profile -DelaySeconds 8 } else { "Happy 此前未运行，跳过恢复。" }
@@ -480,29 +481,51 @@ function Invoke-BackgroundRestartUnlocked {
         Start-Sleep -Milliseconds 100
     }
 
+    $remaining = if ($ids.Count) { @(Get-Process -Id $ids -ErrorAction SilentlyContinue).Count } else { 0 }
+    $summary = @()
+    $problems = @()
+    if ($remaining) { $problems += "仍有 $remaining 个相关进程未退出，可能沿用旧配置。" }
+    $summary += if ($ids.Count) { "已停止 $($ids.Count - $remaining) 个相关进程" } else { "未发现需要重启的进程" }
     $happyStartReport = if ($happyInfo.WasRunning) { Start-HappyDaemon $happyInfo } else { "未启动 Happy。" }
     $lines += ($happyStartReport -split "`r`n|`n")
     if ($appNorm -eq "codex" -and $desktopWasRunning) {
         $lines += (Start-CodexDesktop)
         # Give the desktop app a moment to spawn; stop waiting as soon as it shows up (max 3s).
         $launchDeadline = (Get-Date).AddSeconds(3)
-        while ((Get-Date) -lt $launchDeadline -and -not (Get-Process -Name "ChatGPT", "Codex" -ErrorAction SilentlyContinue)) {
+        do {
             Start-Sleep -Milliseconds 200
-        }
+            $desktopFound = @(Get-CimInstance Win32_Process -Filter "Name='Codex.exe' OR Name='ChatGPT.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { (Test-CodexDesktopProcess $_) -and [int]$_.ProcessId -notin $ids }).Count -gt 0
+        } while (!$desktopFound -and (Get-Date) -lt $launchDeadline)
+        if ($desktopFound) { $summary += "Codex 桌面版已重新启动" }
+        else { $problems += "尚未检测到新启动的 Codex 桌面版，请确认是否需要手动打开。" }
+    } elseif ($ids.Count) {
+        $summary += "请手动重开需要的终端会话"
     }
-
+    if ($happyInfo.WasRunning) {
+        if (Test-HappyDaemonRunning) { $summary += "Happy 已在线，远程会话可能需要重连" }
+        else { $problems += "Happy 未恢复，手机端可能显示离线。" }
+    }
+    foreach ($problem in $problems) {
+        $lines += "问题: $problem"
+    }
     $report = Invoke-ApiSwitchSelfCheck $profile
-    if ($happyInfo.WasRunning -and -not (Test-HappyDaemonRunning)) {
-        $report = [pscustomobject]@{
-            Ok = $false
-            Report = $report.Report + "`r`n问题: happy daemon 未运行，手机端会显示电脑离线"
-        }
+    if (!$report.Ok) { $problems += $report.Summary }
+    if ($problems.Count) {
+        $summary = @($problems) + $summary
+    } else {
+        $summary += "已写入的配置与所选分组一致"
     }
     $lines += "重启后自检:"
     $lines += ($report.Report -split "`r`n|`n")
     Write-TextUtf8NoBom $log (($lines -join [Environment]::NewLine) + [Environment]::NewLine)
 
-    [pscustomobject]@{ Ok=$report.Ok; Text=($lines -join [Environment]::NewLine) }
+    [pscustomobject]@{
+        Ok=($problems.Count -eq 0)
+        Route="$(Get-AppDisplayName $appNorm)    ·    $($profile.relay) / $($profile.group)"
+        Summary=($summary -join "`r`n")
+        Text=($lines -join [Environment]::NewLine)
+    }
 }
 
 function Invoke-BackgroundRestart {
@@ -510,20 +533,45 @@ function Invoke-BackgroundRestart {
     $gate = Enter-SwitchLock 120
     try { $result = Invoke-BackgroundRestartUnlocked -AppType $AppType -ProfileKey $ProfileKey }
     finally { Exit-SwitchLock $gate }
+    Show-RestartResult $result
+}
+
+function Show-RestartResult($Result) {
+    Add-Type -AssemblyName System.Windows.Forms
+    [Windows.Forms.Application]::EnableVisualStyles()
+    $title = if ($Result.Ok) { "重启自检通过" } else { "重启需要检查" }
     try {
-        Add-Type -AssemblyName System.Windows.Forms
-        $icon = if ($result.Ok) { "Information" } else { "Warning" }
-        [Windows.Forms.MessageBox]::Show($result.Text, "api_switch 重启自检", "OK", $icon) | Out-Null
-    } catch {}
+        Import-SwitchView
+        [ApiSwitch.Notice]::SetTheme((Read-DesktopPreferences).Dark)
+        $tone = if ($Result.Ok) { "success" } else { "warning" }
+        [void][ApiSwitch.Notice]::Ask($null,$title,$Result.Route,$Result.Summary,$tone,"","关闭",$Result.Text)
+    } catch {
+        # Keep feedback visible if WinForms compilation failed in the hidden worker.
+        [void][Windows.Forms.MessageBox]::Show($Result.Summary,$title)
+    }
+}
+
+function Start-RestartWorker([string[]]$Arguments) {
+    # SW_HIDE also hides the worker's first WinForms dialog. Suppress only the console.
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = Get-PwshPath
+    $start.Arguments = $Arguments -join " "
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $worker = [Diagnostics.Process]::Start($start)
+    if (!$worker) { throw "无法启动重启自检进程。" }
+    $worker.Dispose()
 }
 
 function Start-BackgroundRestart {
-    param($Profile)
+    param($Profile, [string]$SelectionRevision)
     $appType = Normalize-AppType $Profile.app_type
     $revision = Get-RestartRevision $Profile
+    if ($SelectionRevision -and $revision -cne $SelectionRevision) { throw "重启请求已过期，请刷新后重试。" }
     $log = Get-RestartLogPath
     $args = @(
         "-NoProfile",
+        "-STA",
         "-ExecutionPolicy", "Bypass",
         "-File", ('"' + $script:ScriptPath + '"'),
         "-CodexHome", ('"' + (Get-CodexHomePath) + '"'),
@@ -534,6 +582,6 @@ function Start-BackgroundRestart {
         "-ExpectedRevision", $revision,
         "-LogPath", ('"' + $log + '"')
     )
-    Start-Process -FilePath (Get-PwshPath) -ArgumentList $args -WindowStyle Hidden | Out-Null
+    Start-RestartWorker $args
     $log
 }

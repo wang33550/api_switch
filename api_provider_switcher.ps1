@@ -142,7 +142,11 @@ if ($HappyResurrect) {
 }
 
 if ($BackgroundRestart) {
-    Invoke-BackgroundRestart -AppType $ExpectedApp -ProfileKey $ExpectedProfileKey
+    try { Invoke-BackgroundRestart -AppType $ExpectedApp -ProfileKey $ExpectedProfileKey }
+    catch {
+        Show-RestartResult ([pscustomobject]@{ Ok=$false; Route=(Get-AppDisplayName $ExpectedApp); Summary=$_.Exception.Message; Text="" })
+        exit 1
+    }
     exit 0
 }
 

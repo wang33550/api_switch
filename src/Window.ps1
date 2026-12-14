@@ -183,7 +183,7 @@ function Start-Ui {
     }
 
     function Show-Error([string]$Title, [string]$Message) {
-        [Windows.Forms.MessageBox]::Show((Get-DialogOwner), $Message, $Title, "OK", "Error") | Out-Null
+        [void][ApiSwitch.Notice]::Ask((Get-DialogOwner), $Title, "", $Message, "error", "", "知道了", "")
     }
 
     # Any error escaping an event handler: show where it happened instead of the generic WinForms dialog.
@@ -192,7 +192,7 @@ function Start-Ui {
         param($sender, $e)
         $ex = $e.Exception
         $where = if ($ex.ErrorRecord) { "`r`n`r`n$($ex.ErrorRecord.InvocationInfo.PositionMessage)`r`n$($ex.ErrorRecord.ScriptStackTrace)" } else { "`r`n`r`n$($ex.StackTrace)" }
-        [Windows.Forms.MessageBox]::Show((Get-DialogOwner), "$($ex.Message)$where", "api_switch 内部错误", "OK", "Error") | Out-Null
+        [void][ApiSwitch.Notice]::Ask((Get-DialogOwner), "内部错误", "", $ex.Message, "error", "", "知道了", $where.Trim())
     })
 
     function Save-Preferences {
@@ -274,9 +274,7 @@ function Start-Ui {
     function Confirm-Discard {
         if (!$script:dirty) { return $true }
         if (!$form.Visible) { Restore-FromTray }
-        $answer = [Windows.Forms.MessageBox]::Show($form, "有尚未保存的修改。要放弃这些修改并继续吗？", "未保存的修改",
-            "YesNo", "Warning", "Button2")
-        if ($answer -ne "Yes") { return $false }
+        if (![ApiSwitch.Notice]::Ask($form,"未保存的修改","","继续操作会丢失当前尚未保存的修改。","warning","放弃修改","继续编辑","")) { return $false }
         $script:dirty = $false
         return $true
     }
@@ -383,8 +381,8 @@ function Start-Ui {
         Rebuild-TrayMenu
     }
 
-    function Refresh-Data([string]$Message = "", [switch]$Import, [string]$Details = "", [bool]$Keep = $false) {
-        $ctx = @{Message=$Message; Details=$Details; Import=[bool]$Import; Keep=$Keep}
+    function Refresh-Data([string]$Message = "", [switch]$Import, [string]$Details = "", [bool]$Keep = $false, [string]$AppliedRevision = "") {
+        $ctx = @{Message=$Message; Details=$Details; Import=[bool]$Import; Keep=$Keep; Revision=$AppliedRevision; Target=$script:sel}
         Invoke-Background -BusyText "正在读取配置…" -Arguments @([bool]$Import) -Context $ctx -Work {
             param($doImport)
             Get-DesktopSnapshot $doImport
@@ -394,10 +392,20 @@ function Start-Ui {
             $script:profiles = @($result.Profiles)
             $script:configuredModel = $result.Model
             $script:activeKeys = $result.Active
+            $script:selectionRevisions = $result.Revisions
             $script:pending = $result.Pending
             Render-Tree
             if ($ctx.Import) { $ctx.Message = "已导入 $($result.Imported) 个新分组" }
             Notify-Result $ctx.Message $ctx.Details $ctx.Keep
+            if ($ctx.Revision) {
+                $app = $ctx.Target.App
+                if ($ctx.Revision -cne $result.Revisions[$app] -or $ctx.Target.Key -cne $result.Active[$app] -or
+                    $ctx.Target.Key -eq $result.Pending[$app]) {
+                    Notify-Result "线路已变更，已取消重启提示。" "" $true
+                    return
+                }
+                Request-Restart -AfterApply -Profile (Find-ProfileByKey $script:profiles $ctx.Target.Key)
+            }
         }
     }
     # ---- detail panel modes ---------------------------------------------------
@@ -592,7 +600,7 @@ function Start-Ui {
         }
         if ($m -eq "new-relay" -and !$f.Relay -and $f.BaseUrl) { $f.Relay = Get-RelayNameFromUrl $f.BaseUrl }
         $script:switching = [bool]$Apply
-        $label = if ($Apply) { "正在保存并应用…" } else { "正在保存…" }
+        $label = if ($Apply) { "正在保存并切换…" } else { "正在保存…" }
         Invoke-Background -BusyText $label -Arguments @($f,[bool]$Apply) -Work {
             param($edit,$apply)
             Submit-DesktopEdit $edit $apply
@@ -601,8 +609,8 @@ function Start-Ui {
             if ($err) { Show-Error "保存失败" $err; return }
             Select-AfterWrite $r.Sel
             if ($r.Applied) { Remember-Route $r.Sel }
-            if ($r.Error) { Show-Error "已保存，应用失败" $r.Error }
-            Refresh-Data $r.Message
+            if ($r.Error) { Show-Error "已保存，切换失败" $r.Error }
+            Refresh-Data $r.Message -AppliedRevision $r.SelectionRevision
         }
     }
 
@@ -613,7 +621,7 @@ function Start-Ui {
             $r = @(Get-Relays $script:sel.App | Where-Object { $_.Relay -ieq $script:sel.Relay })[0]
             $q = "删除中转站 '$($r.Relay)' 和它下面的全部 $($r.Keys.Count) 个 Key？`r`n只删除 api_switch 保存的记录，不会改动当前 Codex / Claude Code 的配置文件。"
             if (@($r.Keys.profile_key) -contains $script:activeKeys[$r.App]) { $q += "`r`n如需恢复，可在「新增」中导入当前配置。" }
-            if ([Windows.Forms.MessageBox]::Show((Get-DialogOwner), $q, "确认删除", "YesNo", "Warning") -ne "Yes") { return }
+            if (![ApiSwitch.Notice]::Ask((Get-DialogOwner),"删除中转站","",$q,"error","确认删除","取消","")) { return }
             Invoke-Background -BusyText "正在删除..." -Arguments @($r.App, $r.Relay) -Context $r -Work {
                 param($app, $relay); Remove-Relay -AppType $app -Relay $relay
             } -Done {
@@ -626,7 +634,7 @@ function Start-Ui {
         }
         $p = Get-SelectedProfile
         $extra = if ($p.profile_key -eq $script:activeKeys[$p.app_type]) { "`r`n这是当前配置。删除记录不会停用它，可从「新增」菜单重新导入当前配置。" } else { "" }
-        if ([Windows.Forms.MessageBox]::Show((Get-DialogOwner), "删除 $($p.relay) / $($p.group)？$extra", "确认删除", "YesNo", "Warning") -ne "Yes") { return }
+        if (![ApiSwitch.Notice]::Ask((Get-DialogOwner),"删除分组","","删除 $($p.relay) / $($p.group)？$extra","error","确认删除","取消","")) { return }
         $remaining = @(Get-Relays $p.app_type | Where-Object { $_.Relay -ieq $p.relay })[0].Keys.Count - 1
         Invoke-Background -BusyText "正在删除..." -Arguments @($p.profile_key) -Context @{ P = $p; Remaining = $remaining } -Work {
             param($key); Remove-KeyProfile -ProfileKey $key
@@ -706,7 +714,7 @@ function Start-Ui {
             Select-AfterWrite $tag
             Remember-Route $tag
             if ($r.Note) { $msg += " $($r.Note)" }
-            Refresh-Data $msg -Keep ([bool]$r.Note)
+            Refresh-Data $msg -Keep ([bool]$r.Note) -AppliedRevision $r.SelectionRevision
         }
     }
 
@@ -849,7 +857,7 @@ function Start-Ui {
     }
     $btnSave.add_Click({ Invoke-Save })
     $form.Details.add_Click({
-        if ($script:details) { [void][Windows.Forms.MessageBox]::Show($form, $script:details, "测试详情", "OK", "Information") }
+        if ($script:details) { [void][ApiSwitch.Notice]::Ask($form,"测试详情","","","info","","关闭",$script:details) }
     })
 
     $btnTestAll.add_Click({ Invoke-TestKeys @($script:profiles | ForEach-Object { $_.profile_key }) "全部" })
@@ -885,23 +893,34 @@ function Start-Ui {
             if ($err) { Show-Error "自检失败" $err; return }
             $script:restartHint[$script:sel.Key] = $report.RestartSuggested
             Show-Detail $script:sel
-            $status.Text = ($report.Report -split "`r`n|`n" | Select-Object -Last 1)
-            [Windows.Forms.MessageBox]::Show((Get-DialogOwner), $report.Report, "api_switch 自检", "OK", $(if ($report.Ok) { "Information" } else { "Warning" })) | Out-Null
+            $status.Text = if ($report.Ok) { "配置自检通过" } else { "配置自检发现问题" }
+            $p = Get-SelectedProfile
+            $route = "$(Get-AppDisplayName $p.app_type)    ·    $($p.relay) / $($p.group)"
+            [void][ApiSwitch.Notice]::Ask((Get-DialogOwner),$status.Text,$route,$report.Summary,$(if ($report.Ok) {"success"} else {"warning"}),"","关闭",$report.Report)
         }
     }
 
-    function Request-Restart {
-        $p = Get-SelectedProfile
-        if (-not $p) { return }
-        $q = "将核对 $($p.relay) / $($p.group)，并强制停止匹配的 $(Get-AppDisplayName $p.app_type)、Happy 及其子进程。其他窗口的工作可能中断。请先保存。是否继续？"
-        if ([Windows.Forms.MessageBox]::Show((Get-DialogOwner), $q, "重启并自检", "YesNo", "Warning") -ne "Yes") { return }
+    function Request-Restart([switch]$AfterApply, $Profile = (Get-SelectedProfile)) {
+        $p = $Profile
+        if (!$p -or $script:dirty -or $script:job -or $p.profile_key -cne $script:activeKeys[$p.app_type] -or
+            $p.profile_key -eq $script:pending[$p.app_type]) { return }
+        $revision = $script:selectionRevisions[$p.app_type]
+        $appName = Get-AppDisplayName $p.app_type
+        $route = "$appName    ·    $($p.relay) / $($p.group)"
+        $title = if ($AfterApply) { "新配置已写入" } else { "重启相关进程？" }
+        $dismiss = if ($AfterApply) { "仅修改配置" } else { "取消" }
+        $message = if ($AfterApply) { "新进程可读取新配置，现有会话可能仍用旧线路。`r`n`r`n" } else { "" }
+        $message += "重启会强制停止匹配的 $appName、Happy 及其子进程。`r`n"
+        $message += if ($p.app_type -eq "codex") { "请先保存工作。桌面版会尝试恢复，终端会话需手动重开。" } else { "请先保存工作，自检后手动重开 Claude Code。" }
+        if (![ApiSwitch.Notice]::Ask((Get-DialogOwner),$title,$route,$message,$(if ($AfterApply) {"success"} else {"warning"}),"重启并自检",$dismiss,"")) { return }
         try {
-            $log = Start-BackgroundRestart $p
-            Notify-Result "已启动后台重启+自检。日志: $log" "" $true
+            [void](Start-BackgroundRestart $p -SelectionRevision $revision)
+            Notify-Result "已启动后台重启和自检，完成后将显示结果。"
         } catch {
             Show-Error "重启并自检失败" $_.Exception.Message
         }
     }
+    $form.Restart.add_Click({ Request-Restart })
 
     function Add-MenuItem([string]$Label,[scriptblock]$Handler,[bool]$Enabled=$true,[bool]$Checked=$false,[string]$Id="") {
         $item = [Windows.Forms.ToolStripMenuItem]::new($Label)

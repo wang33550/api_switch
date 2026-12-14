@@ -37,14 +37,19 @@ function Get-DesktopSnapshot([bool]$Import = $false) {
         if ($Import) { $profiles = @(Ensure-SeededStore) }
         $active = @{}
         $pending = @{}
+        $revisions = @{}
         $model = [string](Read-CodexCurrent).model
         foreach ($app in "codex","claudecode") {
             $active[$app] = [string](Get-ActiveProfileKey $profiles $app)
             $p = Find-ProfileByKey $profiles $active[$app]
             $marker = Read-SelectionState $app
+            $revisions[$app] = if ($marker.revision) { $marker.revision } else { 'legacy' }
             # A saved edit can change the URL or key, so matching the live profile may fail.
             # A marker is only a hint about what to apply, never evidence of the active route.
-            if (!$p -and $marker) { $pending[$app] = [string]$marker.profile_key }
+            # Another group may still match the old URL and key after saving this edit.
+            if ($marker -and $marker.profile_key -cne $active[$app]) {
+                $pending[$app] = [string]$marker.profile_key
+            }
             if ($p -and $app -eq "codex") {
                 $policyChanged = $marker.profile_key -eq $p.profile_key -and
                     $marker.PSObject.Properties.Name -contains "model_policy" -and $marker.model_policy -cne $p.model
@@ -52,17 +57,17 @@ function Get-DesktopSnapshot([bool]$Import = $false) {
             }
         }
         [pscustomobject]@{
-            Profiles = $profiles; Active = $active; Pending = $pending
+            Profiles = $profiles; Active = $active; Pending = $pending; Revisions = $revisions
             Model = $model; Imported = $profiles.Count - $before
         }
     } finally { Exit-SwitchLock $gate }
 }
 
 function Get-RouteAction([bool]$Dirty, [bool]$Matched, [bool]$Pending, [bool]$Adding) {
-    if ($Dirty -or $Adding) { return "保存并应用" }
+    if ($Dirty -or $Adding) { return "保存并切换" }
     if ($Pending) { return "应用更改" }
-    if ($Matched) { return "当前线路" }
-    return "切换到此线路"
+    if ($Matched) { return "重启并自检" }
+    return "切换线路"
 }
 
 function Get-RecentRoutes($Profiles, $Recent, [string]$App, [string]$Exclude) {
@@ -105,15 +110,16 @@ function Submit-DesktopEdit($Edit, [bool]$Apply) {
     }
     $outcome = [pscustomobject]@{
         Sel = @{ Type="key"; App=$p.app_type; Relay=$p.relay; Key=$p.profile_key }
-        Message = "已保存 $($p.relay) / $($p.group)"; Applied = $false; Error = ""
+        Message = "已保存 $($p.relay) / $($p.group)"; Applied = $false; Error = ""; SelectionRevision = ""
     }
     if ($Apply) {
         # Use exactly the saved revision. Do not hold the write lock during network I/O.
         try {
             $result = Use-Profile $p
             $outcome.Applied = $true
-            $outcome.Message = "已保存并应用 $($p.relay) / $($p.group)  $($result.Note)"
-        } catch { $outcome.Error = "分组已保存，但应用失败。$($_.Exception.Message)" }
+            $outcome.SelectionRevision = $result.SelectionRevision
+            $outcome.Message = "已保存并切换到 $($p.relay) / $($p.group)  $($result.Note)"
+        } catch { $outcome.Error = "分组已保存，但切换失败。$($_.Exception.Message)" }
     }
     return $outcome
 }

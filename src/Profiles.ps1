@@ -25,7 +25,7 @@ function Read-SelectionState([string]$AppType) {
     } catch { return $null }
 }
 
-function Save-SelectionState([string]$AppType, [string]$ProfileKey, [string]$ModelPolicy) {
+function Save-SelectionState([string]$AppType, [string]$ProfileKey, [string]$ModelPolicy, [switch]$PassThru) {
     $normalized = Normalize-AppType $AppType
     $path = Get-SelectionStatePath $normalized
     Ensure-Dir (Split-Path -Parent $path)
@@ -34,6 +34,7 @@ function Save-SelectionState([string]$AppType, [string]$ProfileKey, [string]$Mod
         $state.model_policy = $ModelPolicy
     }
     Write-TextUtf8NoBom $path (($state | ConvertTo-Json -Depth 4) + [Environment]::NewLine)
+    if ($PassThru) { $state.revision }
 }
 
 function Read-ProfileSnapshot([string]$ProfileKey, [object[]]$KnownProfiles = @()) {
