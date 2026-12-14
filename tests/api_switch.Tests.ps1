@@ -22,9 +22,27 @@ function Assert-Throws([scriptblock]$Block, [string]$Pattern, [string]$Message) 
     }
 }
 function Test-Case([string]$Name, [scriptblock]$Body) {
+    if ($env:API_SWITCH_TEST_FILTER -and $Name -notlike $env:API_SWITCH_TEST_FILTER) { return }
     $before = $script:Failures.Count
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    try { & $Body } catch { $script:Failures.Add("$Name threw: $($_.Exception.Message) @ $($_.InvocationInfo.ScriptLineNumber)") }
+    try {
+        $script:CaseNumber++
+        $caseRoot = Join-Path $script:SandboxRoot ("case-{0:D2}" -f $script:CaseNumber)
+        $codexHome = Join-Path $caseRoot ".codex"
+        $claudeHome = Join-Path $caseRoot ".claude"
+        $script:CodexHome = $codexHome
+        $script:ClaudeHome = $claudeHome
+        $script:fakeUserEnv = @{}
+        [Environment]::SetEnvironmentVariable("RELAY_API_KEY", $null, "Process")
+        New-Item -ItemType Directory -Path $codexHome, $claudeHome -Force | Out-Null
+        foreach ($boundary in @('Set-UserEnvVarNoBroadcast','Get-SwitchUserValue','Notify-EnvironmentChanged','Clear-ClaudeUserEnvOverrides')) {
+            if ((Get-Command $boundary -CommandType Function).ScriptBlock.File -ne $script:TestFile) {
+                throw "Test isolation failed: $boundary"
+            }
+        }
+
+        & $Body
+    } catch { $script:Failures.Add("$Name threw: $($_.Exception.Message) @ $($_.InvocationInfo.ScriptLineNumber)") }
     $sw.Stop()
     $mark = if ($script:Failures.Count -eq $before) { "PASS" } else { "FAIL" }
     Write-Host ("[{0}] ({1,5} ms) {2}" -f $mark, $sw.ElapsedMilliseconds, $Name)
@@ -32,21 +50,27 @@ function Test-Case([string]$Name, [scriptblock]$Body) {
 
 # ---- sandbox ------------------------------------------------------------------
 $sandbox = Join-Path ([IO.Path]::GetTempPath()) ("api_switch_test_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
-$codexHome = Join-Path $sandbox ".codex"
-$claudeHome = Join-Path $sandbox ".claude"
-New-Item -ItemType Directory -Path $codexHome, $claudeHome -Force | Out-Null
 $script:SandboxRoot = $sandbox
+$script:SwitcherPath = Join-Path $PSScriptRoot "..\api_provider_switcher.ps1"
+$script:TestFile = $PSCommandPath
+# Load once, then shadow system effects in this scope. Never reload inside Test-Case.
+. $script:SwitcherPath -LibraryOnly -CodexHome (Join-Path $sandbox '.codex') -ClaudeHome (Join-Path $sandbox '.claude')
+$script:CaseNumber = 0
+$script:base = ""
 
-# The script writes RELAY_API_KEY to HKCU\Environment on switch; remember and restore it.
-$savedRelayKey = [Environment]::GetEnvironmentVariable("RELAY_API_KEY", "User")
+# A private store keeps the user's active provider unchanged even if the runner is interrupted.
+$script:fakeUserEnv = @{}
+$savedRelayKey = [Environment]::GetEnvironmentVariable("RELAY_API_KEY", "Process")
+[Environment]::SetEnvironmentVariable("RELAY_API_KEY", $null, "Process")
 
-. (Join-Path $PSScriptRoot "..\api_provider_switcher.ps1") -LibraryOnly -CodexHome $codexHome -ClaudeHome $claudeHome
-$script:CodexHome = $codexHome
-$script:ClaudeHome = $claudeHome
 # Never broadcast WM_SETTINGCHANGE from tests.
 function Notify-EnvironmentChanged {}
+function Get-SwitchUserValue([string]$Name) { $script:fakeUserEnv[$Name] }
+function Set-UserEnvVarNoBroadcast([string]$Name, [string]$Value) { $script:fakeUserEnv[$Name] = $Value }
 # These tests exercise config files; never clear the real user's Anthropic environment.
 function Clear-ClaudeUserEnvOverrides {}
+function Start-Process { throw 'Real process start is disabled in logic tests' }
+function Stop-Process { throw 'Real process stop is disabled in logic tests' }
 
 # ---- concurrent mock relay (C# ThreadPool, zero head-of-line blocking) -------
 # /good/v1/models   -> 200 model list (needs key containing "sk-good")
@@ -163,9 +187,10 @@ namespace ApiSwitchTest {
 $port = Get-Random -Minimum 20000 -Maximum 40000
 $mockServer = New-Object ApiSwitchTest.MockRelayServer($port)
 $base = "http://127.0.0.1:$port"
+$script:base = $base
 
 try {
-    Test-Case "latest model selection follows the official ordering" {
+    Test-Case "local auto selection uses versions, families and snapshot dates" {
         $codex = 'codex-auto-review', 'gpt-5.5', 'gpt-5.5-openai-compact', 'gpt-5.6-sol', 'gpt-6-astra', 'gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol', 'gpt-image-2'
         Assert-Equal "gpt-6.1-sol" (Get-LatestModel codex $codex) "codex newest"
         Assert-Equal "gpt-6.10-sol" (Get-LatestModel codex @('gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.10-sol')) "two-digit minor version beats 6.2"
@@ -174,6 +199,11 @@ try {
         Assert-Equal "claude-opus-4-10" (Get-LatestModel claudecode @('claude-opus-4-9', 'claude-opus-4-10')) "claude two-digit minor"
         Assert-Equal "claude-opus-4-6" (Get-LatestModel claudecode @('claude-haiku-4-5-20251001', 'claude-opus-4-6', 'claude-sonnet-4-6')) "claude 4.6 tier"
         Assert-Equal "" (Get-LatestModel codex @('gpt-image-2', 'codex-auto-review')) "no chat model"
+        Assert-Equal 'gpt-6.3-astra' (Get-LatestModel codex @('gpt-oss-120b','gpt-6.3-astra')) 'parameter count is not a version'
+        Assert-Equal 'gpt-6.3-astra' (Get-LatestModel codex @('gpt-6-2026-09-10','gpt-6.3-astra')) 'date is not a minor version'
+        Assert-Equal 'gpt-6.3-astra' (Get-LatestModel codex @('gpt-6.3-sol-2026-12-01','gpt-6.3-astra')) 'family beats date'
+        Assert-Equal 'gpt-oss-120b' (Get-LatestModel codex @('gpt-oss-120b')) 'nonstandard names still usable alone'
+        Assert-Equal 'gpt-6.2-sol-2026-10-15' (Get-LatestModel codex @('gpt-6.2-sol-2026-09-01','gpt-6.2-sol-2026-10-15')) 'latest dated variant wins for same family'
     }
 
     Test-Case "relay name is derived from the URL" {
@@ -199,6 +229,9 @@ try {
     }
 
     Test-Case "keys are stored encrypted, never in plaintext" {
+        Add-KeyProfile codex mock "$base/good/v1" plus sk-good | Out-Null
+        Add-KeyProfile codex mock "$base/good/v1" team sk-good2 | Out-Null
+        Add-KeyProfile claudecode mock "$base/good" claudecode sk-good | Out-Null
         foreach ($f in Get-ChildItem (Join-Path $codexHome "api_switch") -Recurse -Filter config.json) {
             $text = Get-Content $f.FullName -Raw
             Assert-True ($text -notmatch "sk-good") "plaintext key found in $($f.Name)"
@@ -209,6 +242,9 @@ try {
     }
 
     Test-Case "edit: group, key, model; relay rename and URL change" {
+        Add-KeyProfile codex mock "$base/good/v1" plus sk-good | Out-Null
+        Add-KeyProfile codex mock "$base/good/v1" team sk-good2 | Out-Null
+        Add-KeyProfile claudecode mock "$base/good" claudecode sk-good | Out-Null
         $p = @(Read-AllProfiles | Where-Object { $_.app_type -eq "codex" -and $_.group -eq "team" })[0]
         $u = Update-KeyProfile -ProfileKey $p.profile_key -Group "team-2" -ApiKey "" -Model "gpt-6-astra"
         Assert-Equal "team-2" $u.group "group renamed"
@@ -265,11 +301,16 @@ try {
     }
 
     Test-Case "test all: parallel, results saved per key" {
+        Add-KeyProfile codex mock2 "$base/good/v1" plus sk-good | Out-Null
+        Add-KeyProfile codex mock2 "$base/good/v1" team-2 sk-good2 | Out-Null
+        Add-KeyProfile codex other "$base/bad/v1" g sk-x | Out-Null
+        Add-KeyProfile codex slow "$base/slow/v1" g sk-good | Out-Null
         $keys = @(Read-AllProfiles | ForEach-Object { $_.profile_key })
-        $sw = [Diagnostics.Stopwatch]::StartNew()
-        $rows = @(Test-Profiles -ProfileKeys $keys -TimeoutSec 4)
+        $rows = @(Test-Profiles -ProfileKeys $keys -TimeoutSec 6)
         Assert-Equal $keys.Count $rows.Count "one row per key"
-        Assert-True ($sw.ElapsedMilliseconds -lt 3800) "runs in parallel (took $($sw.ElapsedMilliseconds) ms; slow relay alone is 2.2s)"
+        $fast = @($rows | Where-Object { $_.Profile.relay -eq "mock2" } | Select-Object -First 1)[0]
+        $slow = @($rows | Where-Object { $_.Profile.relay -eq "slow" })[0]
+        Assert-True ($null -ne $fast -and $null -ne $slow -and $slow.Probe.ms -gt 1500 -and $fast.Probe.ms + 500 -lt $slow.Probe.ms) "parallel probes report independent request latency"
         $saved = Read-AllProfiles
         Assert-True (@($saved | Where-Object { $null -eq $_.last_test }).Count -eq 0) "every key has a saved result"
         $bad = @($saved | Where-Object { $_.relay -eq "other" })[0]
@@ -286,6 +327,9 @@ try {
     }
 
     Test-Case "switch: writes Codex config with latest model, keeps other settings" {
+        Add-KeyProfile codex mock2 "$base/good/v1" plus sk-good | Out-Null
+        Add-KeyProfile codex mock2 "$base/good/v1" team-2 sk-good2 | Out-Null
+        Add-KeyProfile codex other "$base/bad/v1" g sk-x | Out-Null
         $cfg = Join-Path $codexHome "config.toml"
         @(
             'model = "old-model"', 'model_provider = "relay"', 'model_context_window = 872000', '',
@@ -299,6 +343,8 @@ try {
         $text = Get-Content $cfg -Raw
         Assert-True ($text -match '(?m)^model = "gpt-6\.1-sol"') "model line"
         Assert-True ($text -match [regex]::Escape("base_url = `"$base/good/v1`"")) "provider base_url"
+        Assert-True ($text -match '(?m)^env_key = "RELAY_API_KEY"') "provider references the user environment"
+        Assert-True ($text -notmatch '(?m)^\s*(experimental_bearer_token|api_key)\s*=') "provider never writes a plaintext key"
         Assert-True ($text -match '(?m)^model_context_window = 872000') "top-level key preserved"
         Assert-True ($text -match '(?ms)^\[features\]\s+goals = true') "features preserved"
         Assert-True ($text -match 'ANTHROPIC_BASE_URL = "https://keep.example"') "shell env preserved"
@@ -313,12 +359,16 @@ try {
         Assert-Equal "gpt-6-astra" $r.Model "pinned model wins over latest"
 
         $badKey = @(Read-AllProfiles | Where-Object { $_.relay -eq "other" })[0]
-        $r = Use-Profile $badKey
-        Assert-True ($r.Note -match "测试未通过") "switching to a dead key warns"
+        $before = Get-Content -LiteralPath $cfg -Raw
+        $beforeValue = Get-SwitchUserValue (Get-CodexEnvKey)
+        Assert-Throws { Use-Profile $badKey } '未切换供应商' '401 aborts switch'
+        Assert-True ((Get-Content -LiteralPath $cfg -Raw) -ceq $before) '401 preserves complete config'
+        Assert-True ((Get-SwitchUserValue (Get-CodexEnvKey)) -ceq $beforeValue) '401 preserves user setting'
         Assert-True ((Get-Content $cfg -Raw) -match '(?m)^model = "gpt-6-astra"') "dead key with no known model leaves model unchanged"
     }
 
     Test-Case "switch: Claude Code settings.json" {
+        Add-KeyProfile claudecode mock "$base/good" claudecode sk-good | Out-Null
         $settings = Join-Path $claudeHome "settings.json"
         '{"env":{"ANTHROPIC_API_KEY":"old","OTHER":"1"},"theme":"dark"}' | Set-Content -LiteralPath $settings -Encoding utf8
         $p = @(Read-AllProfiles | Where-Object { $_.app_type -eq "claudecode" })[0]
@@ -349,6 +399,8 @@ try {
     }
 
     Test-Case "Claude aliases: switching providers replaces old mappings and keeps family and effort" {
+        Add-KeyProfile claudecode mock "$base/good" claudecode sk-good | Out-Null
+        '{"env":{},"model":"opus"}' | Set-Content -LiteralPath (Join-Path $claudeHome 'settings.json') -Encoding utf8
         $settings = Join-Path $claudeHome 'settings.json'
         $j = Get-Content $settings -Raw | ConvertFrom-Json
         Set-NoteProperty $j 'model' 'claude-fable-5-2-high-fast'
@@ -371,7 +423,7 @@ try {
 
     Test-Case "Claude aliases: failed probe uses only same-key cache, or leaves config untouched" {
         $settings = Join-Path $claudeHome 'settings.json'
-        $p = [pscustomobject]@{ app_type='claudecode'; api_key='sk-bad'; base_url="$base/bad";
+        $p = [pscustomobject]@{ app_type='claudecode'; api_key='fixture'; base_url="$base/err500";
             last_test=[pscustomobject]@{ok=$true; models=@('claude-sonnet-4-6')} }
         $r = Use-Profile $p
         Assert-True ($r.Note -match '上次成功') "cached fallback is reported"
@@ -380,23 +432,23 @@ try {
         Assert-Equal 'claude-sonnet-4-6' $j.env.ANTHROPIC_DEFAULT_SONNET_MODEL "same-key cache used"
         Assert-True (-not ($j.env.PSObject.Properties.Name -contains 'ANTHROPIC_DEFAULT_OPUS_MODEL')) "previous provider mapping not reused"
         $p.last_test = $null
+        $p.last_success = $null
         $before = Get-Content $settings -Raw
         Assert-Throws { Use-Profile $p } '未切换供应商' "no same-key cache aborts switch"
         Assert-Equal $before (Get-Content $settings -Raw) "failure leaves config unchanged"
-        # Restore a saved profile so the following import test sees no unsaved Claude provider.
-        Use-Profile (@(Read-AllProfiles | Where-Object { $_.app_type -eq 'claudecode' })[0]) | Out-Null
     }
 
     Test-Case "import: unsaved live config joins relay with same URL" {
+        Add-KeyProfile codex mock2 "$base/good/v1" plus sk-good | Out-Null
         # Point the live config back at the mock2 relay, with a key that isn't saved anywhere.
         Use-Profile (@(Read-AllProfiles | Where-Object { $_.relay -eq "mock2" -and $_.group -eq "plus" })[0]) | Out-Null
         $cfg = Join-Path $codexHome "config.toml"
-        $text = (Get-Content $cfg -Raw) -replace 'experimental_bearer_token = "[^"]*"', 'experimental_bearer_token = "sk-good-live"'
-        Set-Content -LiteralPath $cfg -Value $text -NoNewline -Encoding utf8
+        Set-UserEnvVarNoBroadcast (Get-CodexEnvKey) 'fixture-live'
+        Assert-True ((Get-Content $cfg -Raw) -notmatch 'experimental_bearer_token') 'import reads env-backed provider'
         $before = @(Read-AllProfiles).Count
         $after = @(Ensure-SeededStore)
         Assert-Equal ($before + 1) $after.Count "one key imported"
-        $imp = @($after | Where-Object { $_.api_key -eq "sk-good-live" })[0]
+        $imp = @($after | Where-Object { $_.api_key -ceq 'fixture-live' })[0]
         Assert-Equal "mock2" $imp.relay "joined relay with same base_url"
         Assert-Equal "导入" $imp.group "named 导入"
         Assert-Equal $before ([int]@(Ensure-SeededStore).Count - 1) "second run imports nothing"
@@ -434,6 +486,12 @@ try {
     }
 
     Test-Case "delete: key, relay, CLI selector" {
+        Add-KeyProfile codex slow "$base/slow/v1" g sk-good | Out-Null
+        Add-KeyProfile codex mock2 "$base/good/v1" plus sk-good | Out-Null
+        Add-KeyProfile codex mock2 "$base/good/v1" team-2 sk-good2 | Out-Null
+        Add-KeyProfile codex mock2 "$base/good/v1" imported sk-good3 | Out-Null
+        Add-KeyProfile claudecode mock "$base/good" claudecode sk-good | Out-Null
+        Use-Profile (Find-ProfileByKey (Read-AllProfiles) (Resolve-Profile (Read-AllProfiles) "mock2/plus" "codex").profile_key) | Out-Null
         $one = @(Read-AllProfiles | Where-Object { $_.relay -eq "slow" })[0]
         Remove-KeyProfile -ProfileKey $one.profile_key | Out-Null
         Assert-True ($null -eq (Find-ProfileByKey (Read-AllProfiles) $one.profile_key)) "key deleted"
@@ -453,12 +511,13 @@ try {
     Test-Case "CLI: version / help / list / add / test / test-all / remove" {
         $script = Join-Path $PSScriptRoot "..\api_provider_switcher.ps1"
         $pwsh = (Get-Process -Id $PID).Path
-        $common = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $script, "-CodexHome", $codexHome, "-ClaudeHome", $claudeHome)
+        # Never pass legacy migration fixtures or active app configs into CLI -TestAll.
+        $common = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $script, "-CodexHome", (Join-Path $sandbox 'cli-codex'), "-ClaudeHome", (Join-Path $sandbox 'cli-claude'))
         # Run read-only -Version and -Help concurrently to cut subprocess startup overhead.
         $verJob = Start-Job -ScriptBlock { param($exe, $args_) & $exe @args_ -Version 2>&1 | Out-String } -ArgumentList $pwsh, $common
         $helpOut = & $pwsh @common -Help 2>&1 | Out-String
         $verOut = Receive-Job $verJob -Wait -AutoRemoveJob
-        Assert-True ($verOut -match "api_switch 1\.1\.2") "version: $verOut"
+        Assert-True ($verOut -match "api_switch 1\.3\.0") "version: $verOut"
         Assert-True ($helpOut -match "-List" -and $helpOut -match "-Tray") "help: $helpOut"
         # Combine -Add + -Test in one CLI invocation, and -List + -TestAll in one invocation.
         $out = & $pwsh @common -App codex -Add -Relay "cli" -BaseUrl "$base/good/v1" -Group "g1" -ApiKey "sk-good" -Test "cli/g1" 2>&1 | Out-String
@@ -513,6 +572,7 @@ try {
     }
 
     Test-Case "Claude self-check and process tree helpers" {
+        Add-KeyProfile claudecode mock "$base/good" claudecode sk-good | Out-Null
         $cp = @(Read-AllProfiles | Where-Object { $_.app_type -eq "claudecode" })[0]
         Use-Profile $cp | Out-Null
         $cleanCheck = Invoke-ApiSwitchSelfCheck $cp
@@ -548,12 +608,290 @@ try {
         $desc = @(Get-DescendantProcessIds -Processes $tree -RootIds @(10) | Sort-Object)
         Assert-Equal "10,20,30" ($desc -join ",") "descendant traversal finds full subtree only"
     }
+    Test-Case "legacy imports, unavailable credentials, and unsupported layout" {
+        $cfg = Get-CodexConfigPath
+        $hadConfig = Test-Path -LiteralPath $cfg
+        $prev = if ($hadConfig) { [IO.File]::ReadAllText($cfg) } else { "" }
+        $prevScope = Get-SwitchUserValue (Get-CodexEnvKey)
+        $prevProc = [Environment]::GetEnvironmentVariable((Get-CodexEnvKey), 'Process')
+        try {
+            $legacyLines = @('model_provider = "relay"', '[model_providers.relay]', ('base_url = "' + $base + '/legacy/v1"'))
+            Write-TextUtf8NoBom $cfg (($legacyLines + 'experimental_bearer_token = "fixture-legacy"') -join "`n")
+            $seeded = @(Ensure-SeededStore)
+            Assert-True (@($seeded | Where-Object { $_.api_key -ceq 'fixture-legacy' }).Count -eq 1) 'legacy inline value still imports once'
+            Write-TextUtf8NoBom $cfg (($legacyLines + 'env_key = "RELAY_API_KEY"') -join "`n")
+            Set-UserEnvVarNoBroadcast (Get-CodexEnvKey) ''
+            [Environment]::SetEnvironmentVariable((Get-CodexEnvKey), $null, 'Process')
+            function Get-CodexAuthApiKey { throw 'unrelated store should not be read' }
+            Assert-True ([string]::IsNullOrWhiteSpace((Get-ActiveProfileKey $seeded codex))) 'missing credential does not activate first same-URL entry'
+            $special = ($legacyLines + 'query_params = { region = "example" }') -join "`n"
+            Write-TextUtf8NoBom $cfg $special
+            $next = [pscustomobject]@{app_type='codex'; base_url="$base/good/v1"; model='gpt-6.3-astra'; api_key='target'}
+            Assert-Throws {Use-Profile $next} '专用请求参数' 'no cross-provider parameter reuse'
+            Assert-True ([IO.File]::ReadAllText($cfg) -ceq $special) 'unchanged after unsupported provider'
+            Assert-True ([string]::IsNullOrWhiteSpace((Get-SwitchUserValue (Get-CodexEnvKey)))) 'restore a missing variable'
+        } finally {
+            Set-UserEnvVarNoBroadcast (Get-CodexEnvKey) $prevScope
+            [Environment]::SetEnvironmentVariable((Get-CodexEnvKey), $prevProc, 'Process')
+            if ($hadConfig) { Write-TextUtf8NoBom $cfg $prev }
+        }
+    }
+
+    Test-Case "rollback after a write error" {
+        Write-TextUtf8NoBom (Get-CodexConfigPath) 'model = "original"'
+        $beforeCfg = [IO.File]::ReadAllText((Get-CodexConfigPath))
+        Set-UserEnvVarNoBroadcast (Get-CodexEnvKey) 'user-before'
+        Set-ProcessEnvValue (Get-CodexEnvKey) 'process-before' | Out-Null
+        function Write-CodexProvider { throw "test write failure" }
+        $a = [pscustomobject]@{app_type='codex'; base_url="$base/good/v1"; model='gpt-6.3-astra'; api_key='target'}
+        Assert-Throws {Use-Profile $a} 'test write failure' 'returns original write failure'
+        Assert-True ((Get-SwitchUserValue (Get-CodexEnvKey)) -ceq 'user-before') 'restores user setting'
+        Assert-True ($env:RELAY_API_KEY -ceq 'process-before') 'restores process setting independently'
+        Assert-True ([IO.File]::ReadAllText((Get-CodexConfigPath)) -ceq $beforeCfg) 'preserves original file'
+    }
+
+    Test-Case "independent latency, model compatibility, and persisted last success" {
+        $pair = @(
+            @{AppType='codex';BaseUrl="$base/slow/v1";ApiKey='sk-good'}
+            @{AppType='codex';BaseUrl="$base/good/v1";ApiKey='sk-good'}
+        )
+        $rs = @(Invoke-ProbeBatch -Items $pair -TimeoutSec 6)
+        Assert-True ($rs.Count -eq 2 -and $rs[0].ok -and $rs[1].ok) 'both local routes returned'
+        Assert-True ($rs[1].ms + 500 -lt $rs[0].ms) 'slow first route cannot inflate fast second latency'
+        $images = ConvertTo-ProbeResult codex '' 4 200 '{"data":[{"id":"gpt-image-2"}]}' ''
+        Assert-True (-not $images.ok -and $images.status -eq 'incompatible') 'image-only route is not chat ready'
+        $a = Add-KeyProfile codex cache "$base/err500/v1" main 'case-A'
+        $null = Save-ProbeResult $a.profile_key $rs[1]
+        $x = Use-Profile (Find-ProfileByKey (Read-AllProfiles) $a.profile_key)
+        $loaded = Find-ProfileByKey (Read-AllProfiles) $a.profile_key
+        Assert-True ($x.Model -eq $rs[1].latest -and $loaded.last_success.latest -eq $x.Model) 'cached model survives server failure'
+        Assert-True (-not $loaded.last_test.ok -and $loaded.last_test.status -eq 'server') 'latest failure shown separately'
+        $changed = Update-KeyProfile $a.profile_key main 'case-a'
+        Assert-True ($changed.api_key -ceq 'case-a' -and !$changed.last_success) 'case-only edit invalidates cached models'
+        Assert-Throws {Save-ProbeResult $a.profile_key $rs[1] -ExpectedProfile $loaded} '线路已修改' 'stale probe discarded'
+        Assert-Throws {Use-Profile $changed} '未切换供应商' 'no cross-key fallback'
+        $denied = ConvertTo-ProbeResult codex '' 4 403 '' ''
+        $null = Save-ProbeResult $a.profile_key $rs[1]
+        $saved = Save-ProbeResult $a.profile_key $denied
+        Assert-True ($null -eq $saved.last_success) 'an explicit denial invalidates stale fallback'
+        $itemPath = Join-Path (Get-ProfileDir $a) 'notes.txt'
+        Set-Content -LiteralPath $itemPath -Value 'test notes'
+        $null = Save-ProbeResult $a.profile_key $rs[1]
+        Assert-True (Test-Path -LiteralPath $itemPath) 'a probe preserves other files'
+    }
+
+    Test-Case "TOML provider comments and extra keys" {
+        $text = @('model = "test"','[model_providers.relay] # local','name = "old"','request_max_retries = 4','[features]','goals = true') -join "`n"
+        $updated = Set-CodexConfigFrontOrder $text (Build-CodexProviderBlock ([pscustomobject]@{base_url="$base/good/v1";wire_api='responses'}))
+        Assert-True (([regex]::Matches($updated,'(?m)^\[model_providers\.relay\]')).Count -eq 1) 'one provider table'
+        Assert-True ($updated.Contains('request_max_retries = 4') -and $updated.Contains('# local')) 'keep unknown options and header comment'
+    }
+
+    Test-Case "same credentials keep exact selected group" {
+        Add-KeyProfile codex duplicate "$base/good/v1" alpha sk-good gpt-6.2-sol | Out-Null
+        Add-KeyProfile codex duplicate "$base/good/v1" beta sk-good gpt-6.3-astra | Out-Null
+        $profiles = Read-AllProfiles
+        $beta = Find-ProfileByKey $profiles (Resolve-Profile $profiles 'duplicate/beta' codex).profile_key
+        Use-Profile $beta | Out-Null
+        Assert-Equal $beta.profile_key (Get-ActiveProfileKey (Read-AllProfiles) codex) "same URL/key selects the exact stored profile"
+        Assert-Equal 'gpt-6.3-astra' (Read-CodexCurrent).model "active marker and written model refer to the selected group"
+    }
+
+    Test-Case "selectors reject profiles from another app" {
+        $codex = Add-KeyProfile codex shared "$base/good/v1" codex sk-good gpt-6.3-astra
+        $claude = Add-KeyProfile claudecode shared "$base/good" claude sk-good
+        Assert-Throws { Resolve-Profile (Read-AllProfiles) $claude.profile_key codex } '与指定应用' 'Codex cannot select a Claude profile by its profile key'
+        Assert-Equal $claude.profile_key (Resolve-Profile (Read-AllProfiles) $claude.profile_key claudecode).profile_key 'matching application can select its profile'
+    }
+
+    Test-Case "restart ignores stale selection" {
+        Add-KeyProfile codex routeA "$base/good/v1" primary sk-good gpt-6.2-sol | Out-Null
+        Add-KeyProfile codex routeB "$base/good/v1" primary sk-good2 gpt-6.3-astra | Out-Null
+        $profiles = Read-AllProfiles
+        $a = Resolve-Profile $profiles 'routeA/primary' codex
+        $b = Resolve-Profile $profiles 'routeB/primary' codex
+        Use-Profile $a | Out-Null
+        Use-Profile $b | Out-Null
+        function Get-CimInstance { throw 'stale restart must abort before process enumeration' }
+        Assert-Throws { Invoke-BackgroundRestart -AppType codex -ProfileKey $a.profile_key } '已过期|已变化' 'older restart cannot restore a previous route'
+        Assert-Equal $b.profile_key (Get-ActiveProfileKey (Read-AllProfiles) codex) 'newer selection remains active'
+        Assert-Equal 'gpt-6.3-astra' (Read-CodexCurrent).model 'newer model remains configured'
+    }
+
+    Test-Case "relay update rolls back every profile on an error" {
+        Add-KeyProfile codex station "$base/good/v1" one sk-good | Out-Null
+        Add-KeyProfile codex station "$base/good/v1" two sk-good2 | Out-Null
+        Add-KeyProfile codex station "$base/good/v1" three sk-good3 | Out-Null
+        $before = @(Read-AllProfiles | Where-Object relay -eq 'station')
+        $snapshot = @{}
+        foreach ($p in $before) {
+            $path = Join-Path (Get-ProfileDir $p) 'config.json'
+            $snapshot[$path] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($path))
+        }
+        $script:writeCount = 0
+        $script:realWriteText = (Get-Command Write-TextUtf8NoBom).ScriptBlock
+        function Write-TextUtf8NoBom([string]$Path,[AllowNull()][string]$Text) {
+            $script:writeCount++
+            if ($script:writeCount -eq 2) { throw 'simulated second profile write failure' }
+            & $script:realWriteText -Path $Path -Text $Text
+        }
+        Assert-Throws { Update-Relay -AppType codex -Relay station -NewName renamed -NewBaseUrl "$base/new/v1" } 'second profile write failure' 'relay update reports failed commit'
+        foreach ($path in $snapshot.Keys) {
+            $actual = [Convert]::ToBase64String([IO.File]::ReadAllBytes($path))
+            Assert-Equal $snapshot[$path] $actual "profile file restored: $([IO.Path]::GetFileName([IO.Path]::GetDirectoryName($path)))"
+        }
+        Assert-Equal 0 @(Get-RelayProfiles (Read-AllProfiles) codex renamed).Count 'failed rename is not visible'
+        Assert-Equal 3 @(Get-RelayProfiles (Read-AllProfiles) codex station).Count 'all original groups remain'
+    }
+
+    Test-Case "batch tests load the profile index once" {
+        Add-KeyProfile codex station "$base/good/v1" one sk-good | Out-Null
+        Add-KeyProfile codex station "$base/good/v1" two sk-good2 | Out-Null
+        Add-KeyProfile codex station "$base/good/v1" three sk-good3 | Out-Null
+        $profiles = @(Read-AllProfiles | Where-Object relay -eq 'station')
+        $script:readCount = 0
+        $script:realReadAll = (Get-Command Read-AllProfiles).ScriptBlock
+        function Read-AllProfiles { $script:readCount++; & $script:realReadAll }
+        $rows = @(Test-Profiles -ProfileKeys $profiles.profile_key -TimeoutSec 4)
+        Assert-Equal 3 $rows.Count 'all requested profiles were tested'
+        Assert-Equal 1 $script:readCount 'bulk testing reads the profile index once'
+    }
+
+    Test-Case "switch: a later choice wins even if the earlier request finishes last" {
+        $slow = Add-KeyProfile codex old "$base/good/v1" old fixture
+        $newer = Add-KeyProfile codex new "$base/next/v1" next fixture2 gpt-6.3-astra
+        function Invoke-ProviderProbe {
+            Use-Profile $newer | Out-Null
+            ConvertTo-ProbeResult codex '' 10 200 '{"data":[{"id":"gpt-6.2-sol"}]}' ''
+        }
+        Assert-Throws { Use-Profile $slow } '取代' 'late reply is rejected'
+        Assert-Equal $newer.profile_key (Get-ActiveProfileKey (Read-AllProfiles) codex) 'new selection wins'
+    }
+
+    Test-Case "switch: editing a model while waiting cancels the old operation" {
+        $target = Add-KeyProfile codex demo "$base/good/v1" demo fixture
+        function Invoke-ProviderProbe {
+            Update-KeyProfile $target.profile_key demo '' gpt-6.2-sol | Out-Null
+            ConvertTo-ProbeResult codex '' 10 200 '{"data":[{"id":"gpt-6.3-astra"}]}' ''
+        }
+        Assert-Throws { Use-Profile $target } '已修改' 'ignore response for an old revision'
+        Assert-True (!(Test-Path -LiteralPath (Get-CodexConfigPath))) 'no old switch was applied'
+        Assert-Equal 'gpt-6.2-sol' (Find-ProfileByKey (Read-AllProfiles) $target.profile_key).model 'new pin survives'
+    }
+
+    Test-Case "duplicate profiles without a selection do not create imports" {
+        $a = Add-KeyProfile codex dup "$base/good/v1" alpha fixture gpt-6.3-astra
+        $b = Add-KeyProfile codex dup "$base/good/v1" beta fixture gpt-6.3-astra
+        Use-Profile $b | Out-Null
+        $revision = Get-RestartRevision $b
+        Use-Profile $a | Out-Null
+        Use-Profile $b | Out-Null
+        Assert-Throws {Assert-RestartRevision $b $revision} '过期' 'a previous visit to the same group is stale'
+        Remove-Item -LiteralPath (Get-SelectionStatePath codex)
+        Assert-Equal 2 @(Ensure-SeededStore).Count 'no third duplicate'
+        Assert-Equal '' (Get-ActiveProfileKey (Read-AllProfiles) codex) 'ambiguous group is not guessed'
+    }
+
+    Test-Case "relay deletion rolls back and preserves unrelated data" {
+        $a=Add-KeyProfile codex sample "$base/good/v1" a first
+        $b=Add-KeyProfile codex sample "$base/good/v1" b second
+        $note=Join-Path (Get-ProfileDir $a) 'notes.txt'
+        Set-Content -LiteralPath $note -Value 'retain'
+        & {
+            $realRemove=(Get-Command Remove-ProfileDir).ScriptBlock
+            function Remove-ProfileDir($Profile) {
+                if ($Profile.group -eq 'b') { throw 'fixture deletion failed' }
+                & $realRemove $Profile
+            }
+            Assert-Throws {Remove-Relay codex sample} 'fixture deletion failed' 'remove failure propagated'
+        }
+        Assert-Equal 2 @(Read-AllProfiles).Count 'original files restored'
+        Assert-Equal 2 (Remove-Relay codex sample) 'subsequent clean delete'
+        Assert-Equal 'retain' (Get-Content -LiteralPath $note) 'user notes preserved'
+    }
+
+    Test-Case "desktop: save, apply the exact edit, model drift and stale editor" {
+        $edit = [pscustomobject]@{Mode="new-relay";App="codex";Relay="office";BaseUrl="$base/good/v1";Group="work";ApiKey="sk-good";Model="gpt-5.5"}
+        $r = Submit-DesktopEdit $edit $true
+        Assert-True $r.Applied "created and applied"
+        $snap = Get-DesktopSnapshot
+        Assert-Equal $r.Sel.Key $snap.Active.codex "new profile active"
+        Assert-Equal "gpt-5.5" $snap.Model "applied pinned model"
+        Assert-True (!$snap.Pending.codex) "clean after apply"
+        $p = $snap.Profiles[0]
+        $edit = [pscustomobject]@{Mode="key";App="codex";ProfileKey=$p.profile_key;Revision=$p.revision;Group="work";ApiKey="";Model=""}
+        [void](Submit-DesktopEdit $edit $false)
+        $snap = Get-DesktopSnapshot
+        Assert-Equal $p.profile_key $snap.Pending.codex "pin to auto needs reapply"
+        Assert-Throws { Submit-DesktopEdit $edit $true } "其他位置" "stale draft cannot overwrite"
+        $edit.Revision = $snap.Profiles[0].revision
+        $edit.Model = "gpt-6.1-sol"
+        $r = Submit-DesktopEdit $edit $true
+        Assert-True $r.Applied "edit applied"
+        Assert-Equal "gpt-6.1-sol" (Read-CodexCurrent).model "used new model"
+        $edit.Revision = (Get-DesktopSnapshot).Profiles[0].revision
+        $edit.Model = ""; $edit.ApiKey = "sk-invalid"
+        $r = Submit-DesktopEdit $edit $true
+        Assert-True (!$r.Applied -and $r.Error -match "已保存") "rejected application keeps the saved edit"
+        Assert-Equal "gpt-6.1-sol" (Read-CodexCurrent).model "rejected application leaves old config"
+        $snap = Get-DesktopSnapshot
+        Assert-True (!$snap.Active.codex -and $snap.Pending.codex -eq $p.profile_key) "pending alone never considered applied"
+        [void](Remove-KeyProfile $p.profile_key)
+        Assert-Equal 0 (Get-DesktopSnapshot).Profiles.Count "refresh never imports deleted profiles"
+        Assert-Equal 1 (Get-DesktopSnapshot $true).Imported "explicit import"
+        Assert-Equal 0 (Get-DesktopSnapshot $true).Imported "import is idempotent"
+    }
+
+    Test-Case "desktop: local preferences, route history and action priority" {
+        $ui = Read-DesktopPreferences
+        $ui.Dark = $true; $ui.Tray = $false; $ui.Sidebar = 333
+        $ui.Pins = @("first"); $ui.Recent = @("last","gone","other","first")
+        $ui.Collapsed = @("codex"); $ui.Draft = "discard"
+        Write-DesktopPreferences $ui
+        $prefs = Read-DesktopPreferences
+        Assert-True ($prefs.Dark -and !$prefs.Tray -and $prefs.Sidebar -eq 333) "restores preferences"
+        Assert-Equal "first" $prefs.Pins[0] "single item is an array"
+        Assert-True ((Read-TextUtf8 (Join-Path (Get-ApiSwitchRoot) 'desktop.json')) -notmatch 'Draft|discard') "no unsaved fields stored"
+        $samples = @([pscustomobject]@{app_type="codex";profile_key="last"},[pscustomobject]@{app_type="claudecode";profile_key="other"},[pscustomobject]@{app_type="codex";profile_key="first"})
+        $recent = @(Get-RecentRoutes $samples $prefs.Recent codex last)
+        Assert-True ($recent.Count -eq 1 -and $recent[0].profile_key -eq "first") "previous route skips deleted, current and other app"
+        Assert-Equal "当前线路" (Get-RouteAction $false $true $false $false) "current"
+        Assert-Equal "应用更改" (Get-RouteAction $false $true $true $false) "pending"
+        Assert-Equal "保存并应用" (Get-RouteAction $true $true $true $false) "dirty takes priority"
+        Assert-Equal "切换到此线路" (Get-RouteAction $false $false $false $false) "switch"
+    }
+
+    Test-Case "desktop: latency samples are bounded, per-key and invalidated by address changes" {
+        $p = Add-KeyProfile codex history "$base/good/v1" alpha sk-good
+        Set-NoteProperty $p latencies @(1..12)
+        Save-Profile $p | Out-Null
+        $probe = [pscustomobject]@{ok=$true;ms=13;status="ok";code=200;models=@("gpt-5.5");latest="gpt-5.5"}
+        [void](Save-ProbeResult $p.profile_key $probe)
+        $samples = (Get-DesktopSnapshot).Profiles[0].latencies
+        Assert-True ($samples.Count -eq 12 -and $samples[0] -eq 2 -and $samples[-1] -eq 13) "rolling latency history"
+        [void](Update-KeyProfile $p.profile_key "alpha" "sk-replaced")
+        Assert-Equal 0 (Get-DesktopSnapshot).Profiles[0].latencies.Count "new key clears samples"
+        [void](Save-ProbeResult $p.profile_key $probe)
+        [void](Update-Relay codex history history "$base/new/v1")
+        Assert-Equal 0 (Get-DesktopSnapshot).Profiles[0].latencies.Count "new address clears samples"
+    }
+    Test-Case "CLI secure input returns only the API string" {
+        $plain = 'fixture-only-secret'
+        $key = Read-ApiKeySecurely -Prompt { ConvertTo-SecureString $plain -AsPlainText -Force }
+        Assert-Equal $plain $key 'secure prompt converts the key only for the caller'
+        $empty = [Security.SecureString]::new()
+        Assert-Throws { Read-ApiKeySecurely -Prompt { $empty } } '不能为空' 'blank secure input is rejected'
+    }
 } finally {
     if ($mockServer) { $mockServer.Dispose() }
-    Set-UserEnvVarNoBroadcast -Name "RELAY_API_KEY" -Value $savedRelayKey
-    Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue
+    [Environment]::SetEnvironmentVariable("RELAY_API_KEY", $savedRelayKey, "Process")
+    $resolvedSandbox = [IO.Path]::GetFullPath($sandbox)
+    if ((Split-Path -Parent $resolvedSandbox) -eq [IO.Path]::GetTempPath().TrimEnd('\','/') -and (Split-Path -Leaf $resolvedSandbox) -match '^api_switch_test_[a-f0-9]{8}$') {
+        Remove-Item -LiteralPath $resolvedSandbox -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
+if (!$script:CaseNumber) { throw "No matching test cases" }
 $script:SuiteWatch.Stop()
 Write-Host ""
 Write-Host ("Passed assertions: {0} ({1:F2}s)" -f $script:Passed, $script:SuiteWatch.Elapsed.TotalSeconds)

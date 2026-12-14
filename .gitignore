@@ -6,6 +6,9 @@
 build/
 dist/
 config.json
+active_profile.json
+desktop.json
+api_switch_active.json
 .env
 .env.*
 *_auth.json

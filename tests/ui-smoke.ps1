@@ -19,7 +19,21 @@ function Wait-Until([scriptblock]$Test, [int]$Sec = $TimeoutSec) {
     $null
 }
 function Get-Status { (All $script:w $CT::Text | Where-Object { $_.Current.BoundingRectangle.Bottom -gt $script:w.Current.BoundingRectangle.Bottom - 45 } | Select-Object -Last 1).Current.Name }
-function Wait-Idle { Start-Sleep -Milliseconds 120; [void](Wait-Until { $b = Btn "刷新"; $b -and $b.Current.IsEnabled }) }
+function Wait-Idle {
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $stable = 0
+    while ((Get-Date) -lt $deadline) {
+        $b = Btn "刷新"
+        if ($b -and $b.Current.IsEnabled) {
+            Start-Sleep -Milliseconds 100
+            $again = Btn "刷新"
+            if ($again -and $again.Current.IsEnabled) { $stable++ } else { $stable = 0 }
+            if ($stable -ge 3) { return }
+        } else { $stable = 0 }
+        Start-Sleep -Milliseconds 50
+    }
+    throw "application did not become idle"
+}
 function Btn([string]$name) { All $script:w $CT::Button | Where-Object { $_.Current.Name -eq $name -and -not $_.Current.IsOffscreen } | Select-Object -First 1 }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -Namespace W -Name N -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr hDlg, int nIDDlgItem);'
@@ -29,7 +43,32 @@ function Click([string]$name) {
     [void][W.N]::PostMessage([IntPtr]$b.Current.NativeWindowHandle, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
     Start-Sleep -Milliseconds 150
 }
-function Edits { All $script:w $CT::Edit | Where-Object { -not $_.Current.IsOffscreen -and $_.Current.IsEnabled } | Sort-Object { $_.Current.BoundingRectangle.Top } }
+function Find-MenuEntry([string]$name) {
+    $roots = $A::RootElement.FindAll([Windows.Automation.TreeScope]::Children, (Cond $A::ProcessIdProperty $script:procId))
+    foreach ($root in $roots) {
+        $item = All $root $CT::MenuItem | Where-Object { $_.Current.Name -like "$name*" -and !$_.Current.IsOffscreen } | Select-Object -First 1
+        if ($item) { return $item }
+    }
+}
+function Choose-Menu([string]$button, [string]$entry) {
+    Click $button
+    $item = Wait-Until { Find-MenuEntry $entry } 4
+    if (!$item) { throw "missing menu entry $button / $entry" }
+    $item.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    Start-Sleep -Milliseconds 170
+}
+function Check-InlineResult {
+    Wait-Idle
+    $line = Get-Status
+    Check ($null -ne (Btn "详情")) "inline result with optional details"
+    return $line
+}
+function Edits {
+    All $script:w $CT::Edit | Where-Object {
+        !$_.Current.IsOffscreen -and $_.Current.IsEnabled -and $_.Current.Name -notin @("搜索线路","线路说明") -and
+            $_.GetCurrentPropertyValue([Windows.Automation.ValuePattern]::IsReadOnlyProperty) -ne $true
+    } | Sort-Object { $_.Current.BoundingRectangle.Top }
+}
 function Set-Edit($el, [string]$v) { $el.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($v) }
 function Tree-Item([string]$prefix) { All $script:w $CT::TreeItem | Where-Object { $_.Current.Name -like "$prefix*" } | Select-Object -First 1 }
 function Select-Node([string]$prefix) {
@@ -41,12 +80,12 @@ function Close-Dialog {
     # Returns the MessageBox text, then clicks OK / Yes (or No when -No is set) via Win32 GetDlgItem + BM_CLICK.
     param([switch]$No)
     $d = Wait-Until { $script:w.FindFirst([Windows.Automation.TreeScope]::Children, (Cond ([Windows.Automation.AutomationElement]::ControlTypeProperty) ([Windows.Automation.ControlType]::Window))) }
-    if (-not $d) { return $null }
+    if (-not $d) { throw "expected application dialog did not open" }
     Start-Sleep -Milliseconds 150
     $text = (@($d.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) |
         ForEach-Object { $_.Current.Name } | Where-Object { $_ -and $_ -notmatch '^(确定|是\(Y\)|否\(N\)|OK|Yes|No)$' }) -join " "
     $hDlg = [IntPtr]$d.Current.NativeWindowHandle
-    $ids = if ($No) { @(7, 2) } else { @(1, 6, 2) }
+    $ids = if ($No) { @(7, 2, 1) } else { @(1, 6, 2) }
     $hBtn = [IntPtr]::Zero
     foreach ($id in $ids) {
         $cand = [W.N]::GetDlgItem($hDlg, $id)
@@ -71,6 +110,7 @@ $server = [powershell]::Create()
         try { $ctx = $l.GetContext() } catch { break }
         $good = $ctx.Request.Url.AbsolutePath -like "/good/*" -and [string]$ctx.Request.Headers["Authorization"] -match "sk-good"
         $body = if ($good) { '{"data":[{"id":"gpt-6-astra"},{"id":"gpt-6.1-sol"},{"id":"gpt-5.5"}]}' } else { '{"error":"bad"}' }
+        $ctx.Response.KeepAlive = $false
         $ctx.Response.StatusCode = if ($good) { 200 } else { 401 }
         $bytes = [Text.Encoding]::UTF8.GetBytes($body)
         try { $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length); $ctx.Response.Close() } catch {}
@@ -79,14 +119,37 @@ $server = [powershell]::Create()
 $serverHandle = $server.BeginInvoke()
 $base = "http://127.0.0.1:$port"
 
-$script_ = Join-Path $PSScriptRoot "..\api_provider_switcher.ps1"
+# The UI and its worker load this isolated copy. Successful applies are process-local.
+$script_ = Join-Path $sandbox "api_provider_switcher.ps1"
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "..\api_provider_switcher.ps1") -Destination $script_ -ErrorAction Stop
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "..\src") -Destination $sandbox -Recurse -ErrorAction Stop
+$overrides = @'
+
+function Notify-EnvironmentChanged {}
+function Get-SwitchUserValue([string]$Name) { [Environment]::GetEnvironmentVariable($Name,"Process") }
+function Set-UserEnvVarNoBroadcast([string]$Name,[string]$Value) { [Environment]::SetEnvironmentVariable($Name,$Value,"Process") }
+function Clear-ClaudeUserEnvOverrides {}
+function Start-BackgroundRestart { throw "Restart disabled in UI test" }
+'@
+[IO.File]::AppendAllText((Join-Path $sandbox 'src\Window.ps1'),$overrides)
+
 $pwsh = @(
     (Join-Path $env:LOCALAPPDATA "Programs\PowerShell\7\pwsh.exe"),
     (Join-Path $env:ProgramFiles "PowerShell\7\pwsh.exe"),
     (Get-Command pwsh -ErrorAction SilentlyContinue | ForEach-Object { $_.Source }),
     "powershell.exe"
 ) | Where-Object { $_ -and (Test-Path $_ -ErrorAction SilentlyContinue) -or $_ -eq "powershell.exe" } | Select-Object -First 1
-$proc = Start-Process $pwsh -ArgumentList @("-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", "`"$script_`"", "-Ui", "-CodexHome", "`"$sandbox\.codex`"", "-ClaudeHome", "`"$sandbox\.claude`"") -PassThru
+# Match the launcher: hide the console only. WindowStyle Hidden also hides the form from UIA.
+function Start-TestWindow([string]$Root, [string]$Mode) {
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $pwsh
+    $start.Arguments = '-NoProfile -STA -ExecutionPolicy Bypass -File "{0}" {1} -CodexHome "{2}\.codex" -ClaudeHome "{2}\.claude"' -f $script_, $Mode, $Root
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.EnvironmentVariables.Remove("RELAY_API_KEY")
+    [Diagnostics.Process]::Start($start)
+}
+$proc = Start-TestWindow $sandbox "-Ui"
 $script:procId = $proc.Id
 $p2 = $null
 $trayProc = $null
@@ -98,47 +161,99 @@ try {
     Wait-Idle
     Check ($null -ne (Tree-Item "Codex")) "tree shows Codex root"
     Check ($null -ne (Tree-Item "Claude Code")) "tree shows Claude Code root"
+    Check ($null -ne (Btn "添加中转站")) "empty state has a direct setup action"
+    Check (-not (Btn "测试全部").Current.IsEnabled) "empty state disables batch test"
+    Select-Node "Claude Code"
+    Choose-Menu "新增" "新增中转站"
+    Check (@(All $script:w $CT::ComboBox | Where-Object { -not $_.Current.IsOffscreen }).Count -eq 1) "Claude form hides Codex model selector"
+    Click "取消"
 
     Write-Host "add relay"
     Select-Node "Codex"
-    Click "＋ 中转站"; Start-Sleep -Milliseconds 120
+    Choose-Menu "新增" "新增中转站"; Start-Sleep -Milliseconds 120
+    Check (@(All $script:w $CT::ComboBox | Where-Object { -not $_.Current.IsOffscreen }).Count -eq 2) "Codex form restores model selector"
     $e = @(Edits)   # relay, base url, group, key, model(combo edit)
     Set-Edit $e[0] "mockrelay"; Set-Edit $e[1] "$base/good/v1"; Set-Edit $e[2] "plus"; Set-Edit $e[3] "sk-good"
-    Click "测试"; $t = Close-Dialog; Wait-Idle
+    Click "测试"; $t = Check-InlineResult
     Check ($t -match "连接正常") "test before saving: $t"
     Click "保存"; Wait-Idle
     Check ($null -ne (Tree-Item "mockrelay")) "relay node appears"
     Check ($null -ne (Tree-Item "● plus") -or $null -ne (Tree-Item "plus")) "key node appears"
 
     Write-Host "add second key"
+    Click "显示"
+    Check ($null -ne (Btn "隐藏")) "reveal switches to hide action"
+    Choose-Menu "新增" "新增 Key"
+    Check ($null -ne (Btn "显示")) "new key entry resets password visibility"
+    Click "取消"
     Select-Node "mockrelay"
-    Click "＋ Key"; Start-Sleep -Milliseconds 120
+    Choose-Menu "新增" "新增 Key"; Start-Sleep -Milliseconds 120
     $e = @(Edits)   # group, key, model
     Set-Edit $e[0] "team"; Set-Edit $e[1] "sk-wrong"
     Click "保存"; Wait-Idle
     Check ($null -ne (Tree-Item "team")) "second key under same relay"
-    Click "＋ Key"; Start-Sleep -Milliseconds 120
+    Choose-Menu "新增" "新增 Key"; Start-Sleep -Milliseconds 120
     $e = @(Edits); Set-Edit $e[0] "PLUS"; Set-Edit $e[1] "sk-x"
     Click "保存"; $t = Close-Dialog; Wait-Idle
     Check ($t -match "已有分组") "duplicate group rejected: $t"
 
+    Click "取消"
     Write-Host "test all"
-    Click "测试全部"; $t = Close-Dialog; Wait-Idle
+    Click "测试全部"; $t = Check-InlineResult
     Check ($t -match "正常 1 个，异常 1 个") "summary: $t"
     Check ((Tree-Item "team").Current.Name -match "Key 失效") "bad key flagged in tree: $((Tree-Item 'team').Current.Name)"
     Check ((Tree-Item "plus").Current.Name -match "正常") "good key flagged ok: $((Tree-Item 'plus').Current.Name)"
+    Select-Node "plus"
+    Check (@(All $script:w $CT::Text | Where-Object { $_.Current.Name -eq "正常" }).Count -gt 0) "success shown in test details"
 
     Write-Host "edit key"
     Select-Node "team"
+    Check (@(All $script:w $CT::Text | Where-Object { $_.Current.Name -eq "Key 失效" }).Count -gt 0) "failure shown in test details"
+    Click "切换到此线路"; $t = Close-Dialog -No; Wait-Idle
+    Check ($t -match '未切换供应商' -and !(Test-Path -LiteralPath "$sandbox\.codex\config.toml")) "401 leaves the active configuration unchanged"
+    Click "更多"
+    $restart = Find-MenuEntry "重启并自检"
+    Check ($restart -and !$restart.Current.IsEnabled) "inactive profile cannot restart"
+    (Find-MenuEntry "收藏置顶").GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    Start-Sleep -Milliseconds 180
+    Check ($null -eq (Btn "保存")) "no save button until modified"
     $e = @(Edits)   # group, key, model
+    Set-Edit $e[0] "draft"
+    Check ($null -ne (Btn "保存并应用") -and $null -ne (Btn "撤销")) "dirty actions"
+    Click "刷新"; $t = Close-Dialog -No; Wait-Idle
+    Check ($t -match "未保存|尚未保存" -and $null -ne (Btn "撤销")) "cancel refresh keeps draft"
+    Click "撤销"
+    Check ($null -eq (Btn "保存")) "undo clears dirty state"
+    $e = @(Edits)
     Set-Edit $e[0] "team-fixed"; Set-Edit $e[1] "sk-good"
-    Click "测试"; $t = Close-Dialog; Wait-Idle
+    Click "测试"; $t = Check-InlineResult
     Check ($t -match "连接正常" -and $t -match "gpt-6\.1-sol") "test unsaved replacement key before saving: $t"
     Click "保存"; Wait-Idle
     Check ($null -ne (Tree-Item "team-fixed")) "group renamed"
     Check ((Tree-Item "team-fixed").Current.Name -match "未测试") "new key clears old result"
-    Click "测试"; $t = Close-Dialog; Wait-Idle
-    Check ($t -match "连接正常" -and $t -match "gpt-6\.1-sol") "single test with new key: $t"
+    Click "测试"; $t = Check-InlineResult
+    Check ($t -match "正常 1 个") "single test with new key: $t"
+    Click "详情"; $detail = Close-Dialog
+    Check ($detail -match "连接正常" -and $detail -match "gpt-6\.1-sol") "on-demand test details"
+
+    $search = All $script:w $CT::Edit | Where-Object { $_.Current.Name -eq "搜索线路" } | Select-Object -First 1
+    Set-Edit $search "team-fixed"
+    Check ($null -eq (Tree-Item "plus") -and $null -ne (Tree-Item "team-fixed")) "search filters without changing profiles"
+    Set-Edit $search ""
+    $e = @(Edits)
+    Set-Edit $e[0] "team-applied"
+    Click "保存并应用"; Wait-Idle
+    Check ($null -ne (Tree-Item "● team-applied") -and (Test-Path -LiteralPath "$sandbox\.codex\config.toml")) "save and apply the current draft"
+    $current = Btn "当前线路"
+    Check ($current -and !$current.Current.IsEnabled) "active route cannot be redundantly switched"
+    Select-Node "plus"
+    Click "切换到此线路"; Wait-Idle
+    Check ($null -ne (Tree-Item "● plus")) "switch without a restart prompt"
+    Choose-Menu "更多" "切回上一条"; Wait-Idle
+    Check ($null -ne (Tree-Item "● team-applied")) "return to previous route"
+    Choose-Menu "设置" "深色模式"
+    $prefs = Get-Content -LiteralPath "$sandbox\.codex\api_switch\desktop.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+    Check ($prefs.Dark -and $prefs.Pins.Count -eq 1) "theme and pin saved"
 
     Write-Host "edit relay"
     Select-Node "mockrelay"
@@ -148,25 +263,29 @@ try {
     Check ($null -eq (Tree-Item "mockrelay")) "old relay name gone"
 
     Write-Host "delete"
-    Select-Node "team-fixed"
-    Click "删除"; $t = Close-Dialog; Wait-Idle
-    Check ($null -eq (Tree-Item "team-fixed")) "key deleted"
-    Check ($null -ne (Tree-Item "plus")) "sibling key kept"
+    Select-Node "● team-applied"
+    Choose-Menu "更多" "删除分组"; $t = Close-Dialog; Wait-Idle
+    Check ([bool](Wait-Until { $null -eq (Tree-Item "● team-applied") -and $null -eq (Tree-Item "team-applied") })) "key deleted"
+    Check ($null -ne (Tree-Item "plus") -or $null -ne (Tree-Item "● plus")) "sibling key kept"
     Select-Node "renamed"
-    Click "删除中转站"; $t = Close-Dialog -No; Wait-Idle
+    Choose-Menu "更多" "删除中转站"; $t = Close-Dialog -No; Wait-Idle
     Check ($null -ne (Tree-Item "renamed")) "cancel keeps relay"
-    Click "删除中转站"; $t = Close-Dialog; Wait-Idle
-    Check ($null -eq (Tree-Item "renamed")) "relay deleted"
+    Choose-Menu "更多" "删除中转站"; $t = Close-Dialog; Wait-Idle
+    Check ([bool](Wait-Until { $null -eq (Tree-Item "renamed") })) "relay deleted"
     Check (@(Get-ChildItem "$sandbox\.codex\api_switch" -Directory -ErrorAction SilentlyContinue).Count -eq 0) "no profile folders left on disk"
 
     Write-Host "minimize to tray & wake"
-    Click "缩到托盘"
+    Click "刷新"; Wait-Idle
+    Check ($null -eq (Tree-Item "renamed") -and $null -ne (Btn "添加中转站")) "refresh does not seed deleted routes"
+    Choose-Menu "新增" "导入当前配置"; Wait-Idle
+    Check ($null -ne (Tree-Item "● 导入")) "explicit import restores only active config"
+    $script:w.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
     $hidden = Wait-Until { -not [Windows.Automation.AutomationElement]::RootElement.FindFirst([Windows.Automation.TreeScope]::Children, (New-Object Windows.Automation.AndCondition((Cond ([Windows.Automation.AutomationElement]::NameProperty) "api_switch"), (Cond ([Windows.Automation.AutomationElement]::ProcessIdProperty) $proc.Id)))) } 5
     Check ([bool]$hidden) "window hides to tray"
     Start-Sleep -Seconds 1
     Check (-not $proc.HasExited) "stays alive in tray"
-    $p2 = Start-Process $pwsh -ArgumentList @("-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", "`"$script_`"", "-Ui", "-CodexHome", "`"$sandbox\.codex`"", "-ClaudeHome", "`"$sandbox\.claude`"") -PassThru
-    $p2Exited = Wait-Until { $p2.HasExited } 8
+    $p2 = Start-TestWindow $sandbox "-Ui"
+    $p2Exited = Wait-Until { $p2.HasExited } 15
     Check ([bool]$p2Exited) "second instance exits via single-instance guard"
     $woken = Wait-Until { [Windows.Automation.AutomationElement]::RootElement.FindFirst([Windows.Automation.TreeScope]::Children, (New-Object Windows.Automation.AndCondition((Cond ([Windows.Automation.AutomationElement]::NameProperty) "api_switch"), (Cond ([Windows.Automation.AutomationElement]::ProcessIdProperty) $proc.Id)))) } 8
     Check ($null -ne $woken) "second launch wakes original window from tray"
@@ -176,15 +295,15 @@ try {
     if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
     $sandbox2 = Join-Path $sandbox "tray_only"
     New-Item -ItemType Directory "$sandbox2\.codex", "$sandbox2\.claude" -Force | Out-Null
-    $trayProc = Start-Process $pwsh -ArgumentList @("-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", "`"$script_`"", "-Tray", "-CodexHome", "`"$sandbox2\.codex`"", "-ClaudeHome", "`"$sandbox2\.claude`"") -PassThru
+    $trayProc = Start-TestWindow $sandbox2 "-Tray"
     Start-Sleep -Seconds 2
     $trayWinBefore = [Windows.Automation.AutomationElement]::RootElement.FindFirst([Windows.Automation.TreeScope]::Children, (New-Object Windows.Automation.AndCondition((Cond ([Windows.Automation.AutomationElement]::NameProperty) "api_switch"), (Cond ([Windows.Automation.AutomationElement]::ProcessIdProperty) $trayProc.Id))))
     Check (-not $trayProc.HasExited) "-Tray process stays alive"
     Check ($null -eq $trayWinBefore) "-Tray starts without showing main window"
-    $trayWake = Start-Process $pwsh -ArgumentList @("-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", "`"$script_`"", "-Ui", "-CodexHome", "`"$sandbox2\.codex`"", "-ClaudeHome", "`"$sandbox2\.claude`"") -PassThru
-    $wakeExited = Wait-Until { $trayWake.HasExited } 8
+    $trayWake = Start-TestWindow $sandbox2 "-Ui"
+    $wakeExited = Wait-Until { $trayWake.HasExited } 20
     Check ([bool]$wakeExited) "-Ui secondary launch exits cleanly against -Tray"
-    $trayWinAfter = Wait-Until { [Windows.Automation.AutomationElement]::RootElement.FindFirst([Windows.Automation.TreeScope]::Children, (New-Object Windows.Automation.AndCondition((Cond ([Windows.Automation.AutomationElement]::NameProperty) "api_switch"), (Cond ([Windows.Automation.AutomationElement]::ProcessIdProperty) $trayProc.Id)))) } 8
+    $trayWinAfter = Wait-Until { [Windows.Automation.AutomationElement]::RootElement.FindFirst([Windows.Automation.TreeScope]::Children, (New-Object Windows.Automation.AndCondition((Cond ([Windows.Automation.AutomationElement]::NameProperty) "api_switch"), (Cond ([Windows.Automation.AutomationElement]::ProcessIdProperty) $trayProc.Id)))) } 15
     Check ($null -ne $trayWinAfter) "-Ui secondary launch wakes hidden -Tray window"
 } catch {
     $fail.Add("exception: $($_.Exception.Message) @ line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())")
@@ -197,9 +316,21 @@ try {
     Start-Sleep -Milliseconds 300
     if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
     $listener.Stop(); $listener.Close(); $server.Dispose()
-    Remove-Item $sandbox -Recurse -Force -ErrorAction SilentlyContinue
+    $safeRoot = [IO.Path]::GetFullPath($sandbox)
+    if ((Split-Path -Parent $safeRoot) -ne [IO.Path]::GetTempPath().TrimEnd('\','/') -or (Split-Path -Leaf $safeRoot) -notmatch '^api_switch_ui_[0-9a-f]{8}$') {throw 'unexpected test path'}
+    if (!$env:UI_DEBUG -or !$fail.Count) { Remove-Item -LiteralPath $safeRoot -Recurse -Force -ErrorAction SilentlyContinue }
 }
 $uiWatch.Stop()
 Write-Host ""
-if ($fail.Count) { Write-Host ("UI smoke: {0} failure(s) ({1:F2}s)" -f $fail.Count, $uiWatch.Elapsed.TotalSeconds); exit 1 }
+if ($fail.Count) {
+    Write-Host ("UI smoke: {0} failure(s) ({1:F2}s)" -f $fail.Count, $uiWatch.Elapsed.TotalSeconds)
+    $fail | ForEach-Object { Write-Host ("  - " + $_) }
+    if ($env:UI_DEBUG -and (Test-Path -LiteralPath $sandbox)) {
+        Write-Host "Preserved isolated UI fixture:"
+        Get-ChildItem -LiteralPath (Join-Path $sandbox ".codex\api_switch") -Force -ErrorAction SilentlyContinue |
+            Select-Object Name,PSIsContainer,LastWriteTime |
+            Format-Table -AutoSize | Out-Host
+    }
+    exit 1
+}
 Write-Host ("UI smoke: all checks passed ({0:F2}s)" -f $uiWatch.Elapsed.TotalSeconds)

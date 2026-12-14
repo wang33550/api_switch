@@ -51,3 +51,12 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build-launcher.ps1
           if ($LASTEXITCODE -ne 0) { throw "build-launcher.ps1 failed with exit code $LASTEXITCODE" }
           if (-not (Test-Path .\启动api_switch.exe)) { throw "启动api_switch.exe was not generated." }
+
+  ui-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run isolated WinForms UI smoke test
+        shell: pwsh
+        run: powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\tests\ui-smoke.ps1
