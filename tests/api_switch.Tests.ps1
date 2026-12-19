@@ -524,7 +524,7 @@ try {
         $verJob = Start-Job -ScriptBlock { param($exe, $args_) & $exe @args_ -Version 2>&1 | Out-String } -ArgumentList $pwsh, $common
         $helpOut = & $pwsh @common -Help 2>&1 | Out-String
         $verOut = Receive-Job $verJob -Wait -AutoRemoveJob
-        Assert-True ($verOut -match "api_switch 1\.3\.0") "version: $verOut"
+        Assert-True ($verOut -match "api_switch 1\.3\.1") "version: $verOut"
         Assert-True ($helpOut -match "-List" -and $helpOut -match "-Tray") "help: $helpOut"
         # Combine -Add + -Test in one CLI invocation, and -List + -TestAll in one invocation.
         $out = & $pwsh @common -App codex -Add -Relay "cli" -BaseUrl "$base/good/v1" -Group "g1" -ApiKey "sk-good" -Test "cli/g1" 2>&1 | Out-String

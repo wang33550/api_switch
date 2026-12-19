@@ -51,7 +51,7 @@ $script:ToolDir = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
 } else {
     Split-Path -Parent $script:ScriptPath
 }
-$script:AppVersion = "1.3.0"
+$script:AppVersion = "1.3.1"
 
 . (Join-Path $script:ToolDir 'src\Runtime.ps1')
 . (Join-Path $script:ToolDir 'src\Profiles.ps1')
